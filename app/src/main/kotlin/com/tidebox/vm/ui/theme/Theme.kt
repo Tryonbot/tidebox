@@ -12,15 +12,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF00639B),
-    secondary = Color(0xFF4F616E),
-    tertiary = Color(0xFF9A4700),
+    primary = Color(0xFF0B6BCB),
+    secondary = Color(0xFF00A0A8),
 )
 
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFF96CCFF),
-    secondary = Color(0xFFB6C9D8),
-    tertiary = Color(0xFFFFB783),
+    primary = Color(0xFF8FC2FF),
+    secondary = Color(0xFF4FD8DE),
 )
 
 @Composable
@@ -28,11 +26,10 @@ fun TideBoxTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
+    val context = LocalContext.current
     val colors = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
         darkTheme -> DarkColors
         else -> LightColors
     }

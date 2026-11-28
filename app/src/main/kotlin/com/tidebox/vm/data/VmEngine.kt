@@ -1,35 +1,55 @@
 package com.tidebox.vm.data
 
-import android.content.Context
+import java.io.File
+import org.json.JSONObject
 
 /**
- * 虚拟机执行层入口。
- *
- * 目前只是骨架：先把导航、清单、镜像管理打通，真正拉起系统的部分（GSI 走 QEMU/proot 一类的
- * 用户态方案）在后续版本接进来。所有调用方都从这里走，避免以后换实现要改 UI。
+ * 实例准备与启动前校验。
+ * 这一版负责：镜像体检、实例目录与设备参数落盘。
+ * 真正的虚拟化执行（无 root 下用 QEMU 用户态）在下一里程碑接入。
  */
 object VmEngine {
 
-    sealed interface Status {
-        data object Idle : Status
-        data class Preparing(val message: String) : Status
-        data class Running(val console: String) : Status
-        data class Failed(val reason: String) : Status
-    }
+    data class Status(val ok: Boolean, val label: String, val detail: String)
 
-    /** 检查这台机器能不能跑起来：镜像是否就位、内核是否支持。 */
-    fun preflight(context: Context, profile: VmProfile): Result<Unit> {
+    fun preflight(profile: VmProfile): Status {
         if (profile.imagePath.isBlank()) {
-            return Result.failure(IllegalStateException("还没有系统镜像，先在应用里下载或选择本地镜像"))
+            return Status(false, "没有镜像", "先选一个系统镜像文件")
         }
-        val image = java.io.File(profile.imagePath)
-        if (!image.exists() || image.length() == 0L) {
-            return Result.failure(IllegalStateException("镜像文件不可读：${profile.imagePath}"))
+        val image = File(profile.imagePath)
+        if (!image.exists()) return Status(false, "镜像丢失", "找不到 " + image.name)
+        if (!image.canRead()) return Status(false, "无法读取", "没有读取权限")
+        if (image.length() < 64L * 1024 * 1024) {
+            return Status(false, "镜像太小", "只有 " + mb(image.length()) + "，不像完整系统镜像")
         }
-        return Result.success(Unit)
+        return Status(true, "校验通过", image.name + " · " + mb(image.length()))
     }
 
-    /** TODO 下一版：接入执行层，启动后返回控制台句柄。 */
-    fun start(context: Context, profile: VmProfile): Result<Status> =
-        preflight(context, profile).map { Status.Preparing("执行层尚未接入") }
+    fun start(profile: VmProfile, store: ImageStore): Status {
+        val check = preflight(profile)
+        if (!check.ok) return check
+
+        val dir = store.instanceDir(profile.id)
+        val config = JSONObject().apply {
+            put("id", profile.id)
+            put("name", profile.name)
+            put("image", profile.imagePath)
+            put("imageBytes", profile.imageBytes)
+            put("cpuCores", profile.cpuCores)
+            put("memoryMb", profile.memoryMb)
+            put("width", profile.width)
+            put("height", profile.height)
+            put("dpi", profile.dpi)
+            put("accel", "tcg")
+            put("createdAt", System.currentTimeMillis())
+        }
+        File(dir, "instance.json").writeText(config.toString(2))
+        File(dir, "data").mkdirs()
+
+        return Status(true, "已准备", "实例参数已写入，执行层接入中")
+    }
+
+    private fun mb(bytes: Long): String =
+        if (bytes >= 1024L * 1024 * 1024) String.format("%.2f GB", bytes / 1024.0 / 1024 / 1024)
+        else String.format("%d MB", bytes / 1024 / 1024)
 }
