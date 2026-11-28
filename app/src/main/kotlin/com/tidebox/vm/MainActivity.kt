@@ -1,0 +1,284 @@
+package com.tidebox.vm
+
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.tidebox.vm.core.BootSequence
+import com.tidebox.vm.core.TidePaths
+import com.tidebox.vm.data.RomImporter
+import com.tidebox.vm.data.RomManifest
+import com.tidebox.vm.data.RomUnpacker
+import com.tidebox.vm.nativeapi.TideNative
+import com.tidebox.vm.nativeapi.TideSession
+import com.tidebox.vm.ui.theme.TideBoxTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { TideBoxTheme { TideBoxHome() } }
+    }
+}
+
+private data class UiState(
+    val manifest: RomManifest? = null,
+    val unpacked: Boolean = false,
+    val completed: Set<String> = emptySet(),
+    val logs: List<String> = emptyList(),
+    val busy: Boolean = false,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TideBoxHome() {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var ui by remember { mutableStateOf(UiState()) }
+    var pickedUri by remember { mutableStateOf<Uri?>(null) }
+
+    fun log(line: String) { ui = ui.copy(logs = (ui.logs + line).takeLast(80)) }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) { log("已取消选择"); return@rememberLauncherForActivityResult }
+        scope.launch {
+            ui = ui.copy(busy = true)
+            pickedUri = uri
+            val name = queryName(ctx.contentResolver, uri)
+            log("选中：$name")
+            try {
+                val scan = withContext(Dispatchers.IO) { RomImporter { ctx.contentResolver.openInputStream(it) }.scan(uri) }
+                log("体检：${scan.manifest.summary()} · zip 条目 ${scan.entryCountInZip}")
+                ui = ui.copy(manifest = scan.manifest, unpacked = false, completed = emptySet(), busy = false)
+            } catch (t: Throwable) {
+                log("入库失败：${t.message ?: t.javaClass.simpleName}")
+                ui = ui.copy(busy = false)
+            }
+        }
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = {
+            Column {
+                Text("Tide Box", fontWeight = FontWeight.Bold)
+                Text("私有 Android 运行时 · 无 QEMU / 无 KVM", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        })
+    }) { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            val manifest = ui.manifest
+            if (manifest == null) {
+                IntroCard(onPick = { picker.launch(arrayOf("*/*")) }, busy = ui.busy)
+            } else {
+                ManifestCard(manifest)
+            }
+
+            // 解包按钮
+            if (manifest != null) {
+                Button(
+                    onClick = {
+                        val u = pickedUri
+                        if (u == null) { log("请重新选择 ROM 包（需要读取句柄）"); picker.launch(arrayOf("*/*")); return@Button }
+                        scope.launch {
+                            ui = ui.copy(busy = true)
+                            try {
+                                val root = TidePaths.systemRoot(ctx, manifest.id)
+                                val r = withContext(Dispatchers.IO) {
+                                    RomUnpacker { ctx.contentResolver.openInputStream(it) }
+                                        .unpack(u, manifest, root) { line -> log(line) }
+                                }
+                                val ok = r.mismatched == 0
+                                log("校验结论：通过 ${r.verified} · 不一致 ${r.mismatched}")
+                                ui = ui.copy(unpacked = ok, busy = false)
+                            } catch (t: Throwable) {
+                                log("解包失败：${t.message ?: t.javaClass.simpleName}")
+                                ui = ui.copy(busy = false)
+                            }
+                        }
+                    },
+                    enabled = !ui.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (ui.unpacked) "重新解包并校验系统树" else "解包系统树并逐文件校验") }
+            }
+
+            // 启动链路
+            if (manifest != null && ui.unpacked) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            ui = ui.copy(busy = true)
+                            val session = TideSession(ctx, manifest.id)
+                            try {
+                                val prep = withContext(Dispatchers.IO) { session.prepare(manifest, 480, 1080, 2400) }
+                                prep.forEach { log("${it.code}: ${it.message}") }
+                                if (prep.all { it.ok }) {
+                                    val launch = withContext(Dispatchers.IO) { session.launch(manifest) }
+                                    launch.forEach { log("${it.code}: ${if (it.ok) "✓" else "✗"} ${it.message}") }
+                                    ui = ui.copy(completed = session.completed(), busy = false)
+                                } else {
+                                    ui = ui.copy(completed = session.completed(), busy = false)
+                                }
+                            } catch (t: Throwable) {
+                                log("启动失败：${t.message ?: t.javaClass.simpleName}")
+                                ui = ui.copy(busy = false)
+                            }
+                        }
+                    },
+                    enabled = !ui.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("准备并启动私有运行时") }
+            }
+
+            // 阶段列表
+            StageList(ui.completed)
+
+            // native 状态提示（诚实）
+            NativeStatusCard()
+
+            // 日志
+            if (ui.logs.isNotEmpty()) LogCard(ui.logs) { ui = ui.copy(logs = emptyList()) }
+        }
+    }
+}
+
+@Composable
+private fun IntroCard(onPick: () -> Unit, busy: Boolean) {
+    Card(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("还没有 ROM", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+            Text(
+                "选择一个 TideBox ROM zip（内含 tidebox_manifest.json 与 system/ 文件树）。" +
+                    "Tide Box 不下载、不内置 ROM。用 tools/pack 把你自己的 Android 17 GSI 打包后导入。",
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(onClick = onPick, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(if (busy) "扫描中…" else "选择 ROM 包")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManifestCard(m: RomManifest) {
+    Card(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Text(m.name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+            Text("${m.id} · API ${m.apiLevel} · ${m.abi}", fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(m.summary(), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                "${ok(m.hasFramework, "framework")}  ${ok(m.hasBin, "system/bin")}  ${ok(m.hasArt, "ART")}",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text("来源：${m.source}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun StageList(completed: Set<String>) {
+    Card(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("启动链路（8 阶段）", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            BootSequence.STAGES.forEach { s ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.background(
+                        if (s.code in completed) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.surfaceVariant, CircleShape).size(8.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text("${s.index}. ${s.title}", fontSize = 13.sp,
+                            fontWeight = if (s.code in completed) FontWeight.SemiBold else FontWeight.Normal)
+                        Text(s.detail, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeStatusCard() {
+    val available = TideNative.available
+    Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("native 运行层：${if (available) "就绪" else "未编译"}",
+                fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+                color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+            if (!available) {
+                Text(
+                    "${TideNative.unavailableReason()}。阶段 1-4（解包/属性/linker）可独立完成；" +
+                        "阶段 5-8 需要在 AOSP/NDK 环境编译 libtide_guest.so 后启用。",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogCard(logs: List<String>, onClear: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f), RoundedCornerShape(14.dp)).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("运行日志", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            TextButton(onClick = onClear) { Text("清空", fontSize = 12.sp) }
+        }
+        logs.takeLast(40).forEach { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+}
+
+private fun ok(flag: Boolean, name: String) = (if (flag) "✓ " else "✗ ") + name
+
+private fun queryName(resolver: android.content.ContentResolver, uri: Uri): String = try {
+    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0) else null
+    } ?: "rom.zip"
+} catch (t: Throwable) { "rom.zip" }
