@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -41,10 +43,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.tidebox.vm.data.ImageImporter
-import com.tidebox.vm.data.ImageStore
-import com.tidebox.vm.data.VmEngine
-import com.tidebox.vm.data.VmProfile
+import com.tidebox.vm.data.BootPlan
+import com.tidebox.vm.data.RomImporter
+import com.tidebox.vm.data.RomPackage
+import com.tidebox.vm.data.RomStore
 import com.tidebox.vm.ui.theme.TideBoxTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -53,33 +55,33 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val store = ImageStore(this)
+        val store = RomStore(this)
         setContent { TideBoxTheme { TideBoxHome(store) } }
     }
 }
 
-private fun fmt(bytes: Long): String = when {
-    bytes <= 0L -> "—"
+private fun fmtGb(bytes: Long): String = when {
+    bytes <= 0L -> "未知"
     bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / 1024.0 / 1024 / 1024)
     else -> String.format("%d MB", bytes / 1024 / 1024)
 }
 
-private fun queryName(store: ImageStore, uri: Uri): String = try {
+private fun queryName(store: RomStore, uri: Uri): String = try {
     store.resolver().query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
         if (c.moveToFirst()) c.getString(0) else null
-    } ?: "image"
+    } ?: "rom.zip"
 } catch (t: Throwable) {
-    "image"
+    "rom.zip"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TideBoxHome(store: ImageStore) {
-    var profile by remember { mutableStateOf(store.loadProfile()) }
+fun TideBoxHome(store: RomStore) {
+    var pkg by remember { mutableStateOf(store.loadPackage()) }
     var logs by remember { mutableStateOf(listOf<String>()) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val importer = remember { ImageImporter(store) }
+    val importer = remember { RomImporter(store) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) {
@@ -92,13 +94,13 @@ fun TideBoxHome(store: ImageStore) {
             logs = logs + "选中：" + name
             try {
                 val result = withContext(Dispatchers.IO) {
-                    importer.import(uri) { line -> logs = logs + line }
+                    importer.scan(uri, name) { line -> logs = logs + line }
                 }
-                store.saveProfile(result)
-                profile = result
-                logs = logs + "镜像就绪，可以启动"
+                store.savePackage(result)
+                pkg = result
+                logs = logs + "体检结论：" + BootPlan.nextStep(result)
             } catch (t: Throwable) {
-                logs = logs + "导入失败：" + (t.message ?: t.javaClass.simpleName)
+                logs = logs + "入库失败：" + (t.message ?: t.javaClass.simpleName)
             } finally {
                 busy = false
             }
@@ -111,7 +113,7 @@ fun TideBoxHome(store: ImageStore) {
                 Column {
                     Text("Tide Box", fontWeight = FontWeight.Bold)
                     Text(
-                        "Android 17 虚拟机 · 本地镜像",
+                        "私有运行时 · ROM 嵌入式，不是虚拟机",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -127,13 +129,13 @@ fun TideBoxHome(store: ImageStore) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            val p = profile
+            val p = pkg
             if (p == null) {
                 Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("还没有虚拟机", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Text("还没有 ROM", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                         Text(
-                            "自己准备好的系统镜像（.img / .raw，或整包 zip）选进来就能建实例，Tide Box 不提供下载。",
+                            "选一个 ROM 包（zip，里面是 system 文件树和系统 APK）。Tide Box 不下载、不内置 ROM，方向也不是 img 镜像开机。",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -142,32 +144,65 @@ fun TideBoxHome(store: ImageStore) {
             } else {
                 Card(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                            Box(
+                                Modifier
+                                    .background(
+                                        if (p.state == RomPackage.STATE_READY) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.error,
+                                        CircleShape,
+                                    )
+                                    .size(8.dp),
+                            )
+                        }
                         Text(
-                            "镜像 " + fmt(p.imageBytes) + " · " +
-                                if (p.kind == VmProfile.KIND_ZIP) "zip 解包" else "裸镜像" +
-                                " · " + p.cpuCores + " 核 / " + p.memoryMb + " MB",
+                            p.archiveName + " · " + fmtGb(p.totalBytes),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            p.imagePath.substringAfterLast('/'),
-                            fontSize = 11.sp,
+                            "文件 " + p.fileCount + " · 系统文件 " + p.systemFileCount + " · 系统 APK " + p.apkCount,
+                            fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Spacer(Modifier.height(4.dp))
-                        Button(
-                            onClick = {
-                                val status = VmEngine.start(p, store)
-                                logs = logs + "启动：" + status.label + " · " + status.detail
-                                if (status.ok) {
-                                    store.updateState(VmProfile.STATE_READY)
-                                    profile = store.loadProfile()
+                        Text(
+                            check(p.hasFramework, "framework") + "   " +
+                                check(p.hasBin, "system/bin") + "   " + check(p.hasArt, "ART"),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text("启动链路", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        BootPlan.stages(p).forEach { s ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    Modifier
+                                        .background(
+                                            if (s.done) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.surfaceVariant,
+                                            CircleShape,
+                                        )
+                                        .size(6.dp),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        s.index.toString() + ". " + s.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (s.done) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                    Text(
+                                        s.detail,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
-                            },
-                            enabled = !busy,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("启动虚拟机") }
+                            }
+                        }
                     }
                 }
             }
@@ -184,9 +219,9 @@ fun TideBoxHome(store: ImageStore) {
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text("处理中…")
+                    Text("扫描中…")
                 } else {
-                    Text(if (profile == null) "选择系统镜像" else "重新导入镜像")
+                    Text(if (pkg == null) "选择 ROM 包" else "换一个 ROM 包")
                 }
             }
 
@@ -216,10 +251,12 @@ fun TideBoxHome(store: ImageStore) {
             }
 
             Text(
-                "当前版本：镜像导入 + 体检 + 实例参数落盘；执行层（无 root 的 QEMU 方案）下一版接入。",
+                "M1 ROM 入库与体检已完成；M2 恢复系统树进行中。",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
 }
+
+private fun check(ok: Boolean, name: String): String = (if (ok) "✓ " else "✗ ") + name
