@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import com.tidebox.vm.data.BootPlan
 import com.tidebox.vm.data.RomImporter
 import com.tidebox.vm.data.RomPackage
+import com.tidebox.vm.data.RomRestorer
 import com.tidebox.vm.data.RomStore
 import com.tidebox.vm.ui.theme.TideBoxTheme
 import kotlinx.coroutines.Dispatchers
@@ -82,6 +83,8 @@ fun TideBoxHome(store: RomStore) {
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val importer = remember { RomImporter(store) }
+    val restorer = remember { RomRestorer(store) }
+    var picked by remember { mutableStateOf<Uri?>(null) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) {
@@ -90,6 +93,7 @@ fun TideBoxHome(store: RomStore) {
         }
         scope.launch {
             busy = true
+            picked = uri
             val name = queryName(store, uri)
             logs = logs + "选中：" + name
             try {
@@ -207,6 +211,47 @@ fun TideBoxHome(store: RomStore) {
                 }
             }
 
+            val target = pkg
+            if (target != null && target.state == RomPackage.STATE_READY) {
+                Button(
+                    onClick = {
+                        val u = picked
+                        if (u == null) {
+                            logs = logs + "请重新选择一次 ROM 包（需要文件读权限句柄）"
+                            picker.launch(arrayOf("*/*"))
+                            return@Button
+                        }
+                        scope.launch {
+                            busy = true
+                            logs = logs + "开始恢复系统树…"
+                            try {
+                                val r = withContext(Dispatchers.IO) {
+                                    restorer.restore(u, target) { line -> logs = logs + line }
+                                }
+                                val updated = target.copy(
+                                    restored = r.mismatched == 0,
+                                    restoredFiles = r.files,
+                                    verifiedFiles = r.verified,
+                                    restoreRoot = r.rootPath,
+                                    restoreSeconds = r.elapsedMs / 1000,
+                                )
+                                store.savePackage(updated)
+                                pkg = updated
+                                logs = logs + BootPlan.nextStep(updated)
+                            } catch (t: Throwable) {
+                                logs = logs + "恢复失败：" + (t.message ?: t.javaClass.simpleName)
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (target.restored) "重新恢复系统树（M2）" else "恢复系统树到私有目录（M2）")
+                }
+            }
+
             Button(
                 onClick = { picker.launch(arrayOf("*/*")) },
                 enabled = !busy,
@@ -251,7 +296,7 @@ fun TideBoxHome(store: RomStore) {
             }
 
             Text(
-                "M1 ROM 入库与体检已完成；M2 恢复系统树进行中。",
+                "M2 恢复层：系统树落盘 + 逐文件 SHA-256 回读校验。",
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

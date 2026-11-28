@@ -19,6 +19,11 @@ data class RomPackage(
     val hasArt: Boolean = false,
     val hasBin: Boolean = false,
     val state: String = STATE_EMPTY,
+    val restored: Boolean = false,
+    val restoredFiles: Int = 0,
+    val verifiedFiles: Int = 0,
+    val restoreRoot: String = "",
+    val restoreSeconds: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -33,6 +38,11 @@ data class RomPackage(
         put("hasArt", hasArt)
         put("hasBin", hasBin)
         put("state", state)
+        put("restored", restored)
+        put("restoredFiles", restoredFiles)
+        put("verifiedFiles", verifiedFiles)
+        put("restoreRoot", restoreRoot)
+        put("restoreSeconds", restoreSeconds)
     }
 
     companion object {
@@ -53,6 +63,11 @@ data class RomPackage(
             hasArt = o.optBoolean("hasArt", false),
             hasBin = o.optBoolean("hasBin", false),
             state = o.optString("state", STATE_EMPTY),
+            restored = o.optBoolean("restored", false),
+            restoredFiles = o.optInt("restoredFiles", 0),
+            verifiedFiles = o.optInt("verifiedFiles", 0),
+            restoreRoot = o.optString("restoreRoot", ""),
+            restoreSeconds = o.optLong("restoreSeconds", 0L),
         )
     }
 }
