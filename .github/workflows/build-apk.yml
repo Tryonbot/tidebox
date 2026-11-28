@@ -1,0 +1,56 @@
+name: build-apk
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build release APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Locate APK
+        id: apk
+        run: |
+          APK=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "path=$APK" >> $GITHUB_OUTPUT
+          echo "APK: $APK"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tidebox-release-apk
+          path: ${{ steps.apk.outputs.path }}
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: tidebox-${{ github.run_number }}
+          name: Tide Box ${{ github.run_number }}
+          body: |
+            Tide Box · clean-room 私有 Android 运行时（无 QEMU / 无 KVM）
+
+            - 阶段 1-4（ROM 体检 / 解包校验 / 私有属性 / linker 命名空间）已实现
+            - 阶段 5-8 需 native 层（native/ 目录，AOSP/NDK 编译 libtide_guest.so）
+            - 用法：先用 tools/pack 把你的 Android 17 GSI 打包成 TideBox ROM，再在 App 内导入
+            - commit ${{ github.sha }}
+          files: ${{ steps.apk.outputs.path }}

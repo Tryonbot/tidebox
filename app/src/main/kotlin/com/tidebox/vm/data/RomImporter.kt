@@ -5,66 +5,38 @@ import java.io.BufferedInputStream
 import java.util.zip.ZipInputStream
 
 /**
- * ROM 包入库与体检。
- * M1 只做只读扫描：不落盘、不占存储，先回答"这个包能不能跑"。
+ * ROM 入库与体检（只读，不落盘）。
+ *
+ * 先回答"这个包能不能跑"：必须是 TideBox ROM zip，带 tidebox_manifest.json，
+ * 且清单体检通过。不下载、不内置任何 ROM。
  */
-class RomImporter(private val store: RomStore) {
+class RomImporter(private val openStream: (Uri) -> java.io.InputStream?) {
+    data class Scan(val manifest: RomManifest, val entryCountInZip: Int)
 
-    fun scan(uri: Uri, archiveName: String, log: (String) -> Unit): RomPackage {
-        var fileCount = 0
-        var systemFiles = 0
-        var apks = 0
-        var hasFramework = false
-        var hasArt = false
-        var hasBin = false
-        var total = 0L
-
-        store.resolver().openInputStream(uri).use { raw ->
+    fun scan(uri: Uri): Scan {
+        var manifestRaw: String? = null
+        var zipEntries = 0
+        openStream(uri).use { raw ->
             requireNotNull(raw) { "读不到选中的文件" }
-            val input = BufferedInputStream(raw)
-            val head = ByteArray(4)
-            input.mark(8)
-            val read = input.read(head)
-            input.reset()
-            val isZip = read == 4 && head[0] == 0x50.toByte() && head[1] == 0x4B.toByte()
-            if (!isZip) {
-                throw IllegalStateException("这不是 ROM 包。Tide Box 不做镜像开机，需要在电脑上把 system.img 拆成系统文件树再打包。")
-            }
-
-            ZipInputStream(input).use { zip ->
+            ZipInputStream(BufferedInputStream(raw)).use { zip ->
                 var e = zip.nextEntry
                 while (e != null) {
-                    val n = e.name.replace('\\', '/')
-                    if (!e.isDirectory) {
-                        fileCount++
-                        if (e.size > 0) total += e.size
-                        val lower = n.lowercase()
-                        if (lower.startsWith("system/") || lower.contains("/system/")) systemFiles++
-                        if (lower.endsWith(".apk")) apks++
-                        if (lower.endsWith("framework.jar") || lower.endsWith("framework-res.apk")) hasFramework = true
-                        if (lower.contains("boot.art") || lower.contains("core-oj.jar") || lower.endsWith("dalvikvm64")) hasArt = true
-                        if (lower.contains("system/bin/")) hasBin = true
+                    zipEntries++
+                    if (!e.isDirectory && e.name == "tidebox_manifest.json") {
+                        manifestRaw = zip.readBytes().toString(Charsets.UTF_8)
                     }
                     zip.closeEntry()
                     e = zip.nextEntry
                 }
             }
         }
-
-        log("扫描完成：文件 " + fileCount + " 个 · 系统文件 " + systemFiles + " 个 · 系统 APK " + apks + " 个")
-        val ready = systemFiles >= 200 && apks >= 10 && hasFramework && hasBin
-        return RomPackage(
-            name = archiveName.substringBeforeLast('.').ifBlank { "Android 系统包" },
-            archiveName = archiveName,
-            rootPath = "",
-            totalBytes = total,
-            fileCount = fileCount,
-            systemFileCount = systemFiles,
-            apkCount = apks,
-            hasFramework = hasFramework,
-            hasArt = hasArt,
-            hasBin = hasBin,
-            state = if (ready) RomPackage.STATE_READY else RomPackage.STATE_PARTIAL,
-        )
+        requireNotNull(manifestRaw) {
+            "包里没有 tidebox_manifest.json。请先用 tools/pack 把 GSI 系统树打包成 TideBox ROM。"
+        }
+        val manifest = RomManifest.parse(manifestRaw!!)
+        require(manifest.runnable) {
+            "清单体检未通过：framework=${manifest.hasFramework} bin=${manifest.hasBin}。需要完整的 Android 系统树。"
+        }
+        return Scan(manifest, zipEntries)
     }
 }

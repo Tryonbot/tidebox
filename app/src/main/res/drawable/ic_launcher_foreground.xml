@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- 潮汐波浪：三条正弦曲线 -->
+    <path android:fillColor="#FFFFFF" android:pathData="M18,58c9,-10 18,10 27,0s18,10 27,0 18,10 18,0v18c0,6 -5,11 -11,11H29c-6,0 -11,-5 -11,-11z"/>
+    <path android:fillColor="#B8F0F2" android:pathData="M18,50c9,-10 18,10 27,0s18,10 27,0 18,10 18,0v8c0,4 -3,7 -7,7 -6,0 -11,-5 -20,5s-18,-10 -27,0c-9,10 -18,-10 -27,0z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M54,26a6,6 0,1 0,0.01 0z"/>
+</vector>

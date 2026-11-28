@@ -1,0 +1,83 @@
+name: pack-rom
+
+on:
+  workflow_dispatch:
+    inputs:
+      gsi_url:
+        description: "GSI zip 直链（谷歌官方 Android 17 arm64 GSI）"
+        required: true
+        default: "https://googledownloads.cn/developers/android/cinnamonbun/images/gsi/aosp_arm64-exp-DP11.261030.003-16847878-1cb1c525.zip"
+      rom_tag:
+        description: "ROM 版本标签"
+        required: true
+        default: "tidebox-a17-gsi-arm64"
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境与磁盘
+        run: |
+          df -h /
+          sudo apt-get update -y
+          sudo apt-get install -y android-sdk-libsparse-utils e2fsprogs erofs-utils zip unzip
+
+      - name: 下载 GSI
+        run: |
+          mkdir -p work
+          curl -L --retry 3 --retry-delay 5 -o work/gsi.zip "${{ inputs.gsi_url }}"
+          ls -lh work/gsi.zip
+
+      - name: 解压并识别镜像
+        run: |
+          cd work
+          unzip -o gsi.zip -d gsi
+          IMG=$(find gsi -name 'system*.img' -type f | head -1)
+          echo "镜像: $IMG"
+          KIND=$(python3 ../tools/pack/inspect_image.py "$IMG" kind.txt | grep -o 'kind=[a-z0-9]*' | cut -d= -f2)
+          echo "格式: $KIND"
+          echo "IMG=$PWD/$IMG" >> $GITHUB_ENV
+          echo "KIND=$KIND" >> $GITHUB_ENV
+
+      - name: 导出系统树（无需 root/mount）
+        run: |
+          mkdir -p out/system
+          python3 tools/pack/export_tree.py "$IMG" "$KIND" out/system
+          echo "文件数: $(find out/system -type f | wc -l)"
+          du -sh out/system
+
+      - name: 生成 SHA-256 清单
+        run: |
+          python3 tools/pack/build_manifest.py out/system out/tidebox_manifest.json \
+            --id "${{ inputs.rom_tag }}" \
+            --name "Android 17 GSI · arm64 · 用户导入" \
+            --api 37 --abi arm64-v8a \
+            --source "${{ inputs.gsi_url }}"
+          cat out/tidebox_manifest.json | python3 -m json.tool | head -20
+
+      - name: 打包 ROM
+        run: |
+          python3 tools/pack/pack_rom.py out/system out/tidebox_manifest.json \
+            "tidebox-${{ inputs.rom_tag }}.zip"
+          sha256sum "tidebox-${{ inputs.rom_tag }}.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          df -h /
+
+      - name: 发布 ROM
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.rom_tag }}
+          name: TideBox ROM ${{ inputs.rom_tag }}
+          body: |
+            由谷歌官方 Android 17 GSI 解包生成的 TideBox ROM。
+
+            结构：tidebox_manifest.json + system/ 文件树
+            用法：在 Tide Box App 内选择本 zip 导入。
+          files: |
+            tidebox-${{ inputs.rom_tag }}.zip
+            SHA256SUMS.txt
+            out/tidebox_manifest.json
