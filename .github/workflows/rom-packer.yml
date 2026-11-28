@@ -1,0 +1,89 @@
+name: pack-rom
+
+on:
+  workflow_dispatch:
+    inputs:
+      gsi_url:
+        description: "GSI zip 直链"
+        required: true
+        default: "https://googledownloads.cn/developers/android/cinnamonbun/images/gsi/aosp_arm64-exp-DP11.261030.003-16847878-1cb1c525.zip"
+      rom_tag:
+        description: "ROM 版本标签"
+        required: true
+        default: "rom-a17-arm64-dp11"
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境与磁盘
+        run: |
+          df -h /
+          sudo apt-get update -y
+          sudo apt-get install -y android-sdk-libsparse-utils erofs-utils zip rsync
+
+      - name: 下载 GSI
+        run: |
+          mkdir -p work
+          curl -L --retry 3 --retry-delay 5 -o work/gsi.zip "${{ inputs.gsi_url }}"
+          ls -la work
+
+      - name: 解压并识别镜像
+        run: |
+          cd work
+          unzip -o gsi.zip -d gsi
+          find gsi -type f -printf '%s %p\n' | sort -rn | head -10
+          IMG=$(find gsi -name 'system*.img' -type f | head -1)
+          echo "镜像: $IMG"
+          python3 ../tools/pack/scan_img.py "$IMG" kind.txt
+          echo "IMG=$PWD/$IMG" >> $GITHUB_ENV
+
+      - name: 转成可挂载镜像
+        run: |
+          cd work
+          KIND=$(cat kind.txt)
+          if [ "$KIND" = "sparse" ]; then simg2img "$IMG" system.raw; else cp "$IMG" system.raw; fi
+          ls -la system.raw
+
+      - name: 挂载并导出系统树
+        run: |
+          mkdir -p out/rom/system
+          sudo mkdir -p /mnt/rom
+          sudo mount -o loop,ro work/system.raw /mnt/rom || sudo mount -t erofs -o loop,ro work/system.raw /mnt/rom
+          ls /mnt/rom | head -30
+          sudo rsync -aH --numeric-ids /mnt/rom/ out/rom/system/
+          sudo umount /mnt/rom
+          sudo du -sh out/rom/system
+          find out/rom/system -name '*.apk' | wc -l
+
+      - name: 生成清单
+        run: python3 tools/pack/manifest.py out/rom/system out/rom/manifest.json
+
+      - name: 打包 ROM
+        run: |
+          rm -f work/gsi.zip work/system.raw
+          df -h /
+          cd out/rom
+          sudo zip -qry ../../tidebox-rom.zip system manifest.json
+          cd ../..
+          mv tidebox-rom.zip tidebox-${{ inputs.rom_tag }}.zip
+          ls -la tidebox-${{ inputs.rom_tag }}.zip
+          sha256sum tidebox-${{ inputs.rom_tag }}.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.rom_tag }}
+          name: ROM ${{ inputs.rom_tag }}
+          body: |
+            Android 17 GSI（aosp_arm64，无 GMS）拆包产物。
+            结构：system/ 文件树 + manifest.json
+          files: |
+            tidebox-${{ inputs.rom_tag }}.zip
+            SHA256SUMS.txt
+            out/rom/manifest.json
