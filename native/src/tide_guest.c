@@ -246,9 +246,16 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
     }
     diag_append("device bridges: network/audio/sensor/battery/camera endpoints bound");
 
-    /* 阶段 6：system_server。校验客体产物，缺产物明确失败，不伪造成功 */
+    /* 阶段 6：system_server。校验客体产物，缺产物明确失败，不伪造成功。
+     * 兼容两种系统树布局：
+     *   - 传统：systemRoot/bin/app_process64
+     *   - system-as-root（标准 GSI）：systemRoot/system/bin/app_process64
+     */
     char app_process[800];
     snprintf(app_process, sizeof(app_process), "%s/bin/app_process64", root);
+    if (access(app_process, X_OK) != 0) {
+        snprintf(app_process, sizeof(app_process), "%s/system/bin/app_process64", root);
+    }
     if (access(app_process, X_OK) != 0) {
         char m[600];
         snprintf(m, sizeof(m), "guest artifact missing: %s (need AOSP app_process64)", app_process);
@@ -265,8 +272,12 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
         setenv("TIDE_GUEST_GPU_SOCKET", gpu, 1);
         setenv("TIDE_GUEST_INPUT_SOCKET", input, 1);
         setenv("LD_LIBRARY_PATH", root, 1);
-        char classpath[1024];
-        snprintf(classpath, sizeof(classpath), "-Djava.class.path=%s/framework:%s/framework/oat/arm64", root, root);
+        /* framework 路径同样兼容两种布局 */
+        char fwdir[800];
+        snprintf(fwdir, sizeof(fwdir), "%s/framework", root);
+        if (access(fwdir, X_OK) != 0) snprintf(fwdir, sizeof(fwdir), "%s/system/framework", root);
+        char classpath[1200];
+        snprintf(classpath, sizeof(classpath), "-Djava.class.path=%s:%s/oat/arm64", fwdir, fwdir);
         execl(app_process, "app_process64", classpath,
               "com.android.server.SystemServer", (char *)NULL);
         _exit(127);
