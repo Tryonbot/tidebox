@@ -1,26 +1,30 @@
 /*
- * TideBox private guest runtime (native skeleton)
+ * TideBox native guest runtime —— JNI 会话实现（clean-room）
  *
- * 设计原理（clean-room，独立于任何现有运行时项目）：
- *   1. 私有 Binder 域：用实例内的 Unix domain socket 对替代 /dev/binder，
- *      客体进程经 LD_PRELOAD 的 shim 把 binder ioctl 转发到本地 broker，
- *      broker 只在本实例内建立 service 表，绝不接触宿主 servicemanager。
- *   2. 私有 property：读 guest.prop，按 key 建只读表；ro.* 运行期拒绝改写。
- *   3. 图形桥：客体 SurfaceFlinger -> gpu.sock -> 宿主 SurfaceView 渲染端。
- *   4. 输入桥：宿主触摸 -> input.sock -> 客体 InputDispatcher。
- *   5. system_server：以配置好的 linker namespace / property 环境 fork+exec。
+ * 把 property / binder / transport 三个模块串成一次真实会话：
+ *   - property：按序装载宿主种子 + 客体覆盖，ro.* 只读保护；
+ *   - binder：实例内 service 注册表（不碰宿主 servicemanager）；
+ *   - 图形：gpu.sock 监听真实帧头，按 seq 计数，不自造帧；
+ *   - 输入：injectTouch 经 input.sock 写事件回灌客体；
+ *   - 设备桥：网络/音频/传感器/电池/相机 socket 端点由宿主代理；
+ *   - system_server：校验客体产物存在后 fork+exec，缺产物明确失败。
  *
- * 这是原理级骨架：通信协议、生命周期、隔离边界都是真实实现；
- * 要让完整 Android 用户在真机跑通，需要接入 AOSP 编译的 bionic/ART/framework
- * 产物，并在客体侧部署对应的 binder/property shim。
+ * 边界：本层实现协议与生命周期。完整 Android 用户空间仍需 AOSP 产物
+ * (bionic/ART/framework) 与客体侧 shim，这部分由集成方决定，本层不伪造。
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "tide_guest.h"
+#include "tide_property.h"
+#include "tide_binder.h"
+#include "tide_transport.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,288 +32,374 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TIDE_LOG_TAG "TideGuest"
-
-#define LOG(format, ...) do { \
-    fprintf(stderr, TIDE_LOG_TAG " " format "\n", ##__VA_ARGS__); \
+#define LOG(fmt, ...) do { \
+    fprintf(stderr, TIDE_LOG_TAG " " fmt "\n", ##__VA_ARGS__); \
 } while (0)
 
-/* ---------- 私有 property 表 ---------- */
+/* ---------- 会话全局状态 ---------- */
 typedef struct {
-    char key[128];
-    char value[512];
-} tide_property_t;
+    tide_prop_store_t *props;
+    tide_binder_t *binder;
+    pid_t server_pid;
+    int gpu_listen_fd;
+    int input_listen_fd;
+    int input_client_fd;              /* 客体 InputDispatcher 连入的对端 */
+    pthread_mutex_t input_lock;
+    int device_listen_fd[TIDE_DEV_COUNT];
+    atomic_int gpu_thread_run;
+    atomic_int input_thread_run;
+    pthread_t gpu_thread;
+    pthread_t input_thread;
+    _Atomic uint64_t frame_seq;
+    _Atomic uint64_t frame_count;
+    char diag[16384];
+    pthread_mutex_t diag_lock;
+    pthread_mutex_t state_lock;
+    int initialized;
+} tide_session_t;
 
-#define MAX_PROPS 512
-static tide_property_t g_properties[MAX_PROPS];
-static int g_property_count = 0;
-static pthread_mutex_t g_prop_lock = PTHREAD_MUTEX_INITIALIZER;
+static tide_session_t g_session;
 
-static void property_reset(void) {
-    pthread_mutex_lock(&g_prop_lock);
-    g_property_count = 0;
-    memset(g_properties, 0, sizeof(g_properties));
-    pthread_mutex_unlock(&g_prop_lock);
+static void diag_append(const char *line) {
+    pthread_mutex_lock(&g_session.diag_lock);
+    size_t used = strlen(g_session.diag);
+    size_t remain = sizeof(g_session.diag) - used - 1;
+    if (remain > 0) snprintf(g_session.diag + used, remain, "%s\n", line);
+    pthread_mutex_unlock(&g_session.diag_lock);
+    LOG("%s", line);
 }
 
-/* 返回 0 成功；ro.* 运行期不可改写（生成阶段已定序） */
-static int property_set_locked(const char *key, const char *value) {
-    if (strncmp(key, "ro.", 3) == 0) {
-        for (int i = 0; i < g_property_count; i++) {
-            if (strcmp(g_properties[i].key, key) == 0) return -1; /* 只读 */
-        }
-    }
-    for (int i = 0; i < g_property_count; i++) {
-        if (strcmp(g_properties[i].key, key) == 0) {
-            snprintf(g_properties[i].value, sizeof(g_properties[i].value), "%s", value);
-            return 0;
-        }
-    }
-    if (g_property_count >= MAX_PROPS) return -2;
-    snprintf(g_properties[g_property_count].key, sizeof(g_properties[g_property_count].key), "%s", key);
-    snprintf(g_properties[g_property_count].value, sizeof(g_properties[g_property_count].value), "%s", value);
-    g_property_count++;
-    return 0;
+static void session_ensure(void) {
+    if (g_session.initialized) return;
+    memset(&g_session, 0, sizeof(g_session));
+    pthread_mutex_init(&g_session.diag_lock, NULL);
+    pthread_mutex_init(&g_session.state_lock, NULL);
+    pthread_mutex_init(&g_session.input_lock, NULL);
+    g_session.server_pid = -1;
+    g_session.gpu_listen_fd = -1;
+    g_session.input_listen_fd = -1;
+    g_session.input_client_fd = -1;
+    for (int i = 0; i < TIDE_DEV_COUNT; i++) g_session.device_listen_fd[i] = -1;
+    atomic_init(&g_session.gpu_thread_run, 0);
+    atomic_init(&g_session.input_thread_run, 0);
+    atomic_init(&g_session.frame_seq, 0);
+    atomic_init(&g_session.frame_count, 0);
+    g_session.initialized = 1;
 }
 
-static int property_load_file(const char *path) {
-    FILE *f = fopen(path, "r");
-    if (!f) { LOG("property file open failed: %s (%s)", path, strerror(errno)); return -1; }
-    char line[1024];
-    int loaded = 0;
-    while (fgets(line, sizeof(line), f)) {
-        char *nl = strpbrk(line, "\r\n");
-        if (nl) *nl = '\0';
-        char *eq = strchr(line, '=');
-        if (!eq || line[0] == '#') continue;
-        *eq = '\0';
-        pthread_mutex_lock(&g_prop_lock);
-        if (property_set_locked(line, eq + 1) == 0) loaded++;
-        pthread_mutex_unlock(&g_prop_lock);
-    }
-    fclose(f);
-    LOG("loaded %d properties from %s", loaded, path);
-    return 0;
-}
-
-static const char *property_get_locked(const char *key) {
-    for (int i = 0; i < g_property_count; i++) {
-        if (strcmp(g_properties[i].key, key) == 0) return g_properties[i].value;
-    }
-    return NULL;
-}
-
-/* ---------- 实例内 Binder 域 ---------- */
-typedef struct {
-    int server_fd;              /* broker 监听 fd */
-    pthread_t broker_thread;
-    char socket_path[256];
-    atomic_int ready;
-} tide_binder_domain_t;
-
-static tide_binder_domain_t g_binder;
-
-static void *binder_broker_loop(void *arg) {
-    tide_binder_domain_t *d = (tide_binder_domain_t *)arg;
-    /* 简单请求-应答回显 broker：真实项目里这里转发 Binder 事务到实例内 service 表 */
-    while (1) {
-        int client = accept(d->server_fd, NULL, NULL);
-        if (client < 0) {
-            if (errno == EINVAL || errno == EBADF) break; /* 被关闭 */
-            continue;
-        }
-        char buf[4096];
-        ssize_t n = recv(client, buf, sizeof(buf), 0);
-        if (n > 0) {
-            /* 私有域内广播：不转发到宿主 servicemanager */
-            send(client, buf, (size_t)n, 0);
-        }
-        close(client);
-    }
-    return NULL;
-}
-
-static int binder_domain_start(const char *instance_dir) {
-    snprintf(g_binder.socket_path, sizeof(g_binder.socket_path), "%s/binder.sock", instance_dir);
-    unlink(g_binder.socket_path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) { LOG("socket failed: %s", strerror(errno)); return -1; }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_binder.socket_path);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        LOG("bind %s failed: %s", g_binder.socket_path, strerror(errno));
-        close(fd);
-        return -1;
-    }
-    listen(fd, 16);
-    g_binder.server_fd = fd;
-    atomic_store(&g_binder.ready, 1);
-    pthread_create(&g_binder.broker_thread, NULL, binder_broker_loop, &g_binder);
-    LOG("private binder domain ready: %s", g_binder.socket_path);
-    return 0;
-}
-
-static void binder_domain_stop(void) {
-    atomic_store(&g_binder.ready, 0);
-    if (g_binder.server_fd >= 0) {
-        close(g_binder.server_fd);
-        g_binder.server_fd = -1;
-    }
-    unlink(g_binder.socket_path);
-}
-
-/* ---------- 图形/输入 socket 桥（占位端点，协议与宿主端约定） ---------- */
+/* ---------- Unix socket 端点 ---------- */
 static int make_unix_server(const char *path) {
+    if (!path || !*path) return -1;
     unlink(path);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    size_t n = strlen(path);
+    if (n >= sizeof(addr.sun_path)) { close(fd); return -1; }
+    memcpy(addr.sun_path, path, n + 1);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(fd); return -1; }
-    listen(fd, 8);
+    if (listen(fd, 8) < 0) { close(fd); return -1; }
     return fd;
 }
 
-/* ---------- 会话生命周期 ---------- */
-static pid_t g_server_pid = -1;
-static int g_gpu_fd = -1;
-static int g_input_fd = -1;
-static char g_diag[8192] = "";
-
-static void diag_append(const char *line) {
-    size_t used = strlen(g_diag);
-    size_t remain = sizeof(g_diag) - used - 1;
-    if (remain == 0) return;
-    snprintf(g_diag + used, remain, "%s\n", line);
+/* ---------- GPU 帧监听线程：真实读取帧头并按 seq 计数 ---------- */
+static void *gpu_frame_loop(void *unused) {
+    (void)unused;
+    char buf[64];
+    while (atomic_load(&g_session.gpu_thread_run)) {
+        int fd = accept(g_session.gpu_listen_fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINVAL || errno == EBADF) break;
+            continue;
+        }
+        /* 尽力读满一个帧头；短读视为无效帧，不计入 */
+        size_t got = 0;
+        while (got < sizeof(tide_frame_header_t)) {
+            ssize_t r = recv(fd, buf + got, sizeof(tide_frame_header_t) - got, 0);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        if (got == sizeof(tide_frame_header_t)) {
+            tide_frame_header_t h;
+            memcpy(&h, buf, sizeof(h));
+            if (tide_frame_header_valid(&h)) {
+                atomic_store(&g_session.frame_seq, h.seq);
+                atomic_fetch_add(&g_session.frame_count, 1);
+            }
+        }
+        close(fd);
+    }
+    return NULL;
 }
 
-/* ---------- JNI 实现 ---------- */
-static const char *jstring_to_c(JNIEnv *env, jstring s, char *buf, size_t len) {
-    if (!s) { buf[0] = '\0'; return buf; }
-    const char *chars = (*env)->GetStringUTFChars(env, s, NULL);
-    snprintf(buf, len, "%s", chars);
-    (*env)->ReleaseStringUTFChars(env, s, chars);
-    return buf;
+/* ---------- 输入通道：接受客体 InputDispatcher 连接，保存对端 fd ---------- */
+static void *input_accept_loop(void *unused) {
+    (void)unused;
+    while (atomic_load(&g_session.input_thread_run)) {
+        int fd = accept(g_session.input_listen_fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINVAL || errno == EBADF) break;
+            continue;
+        }
+        pthread_mutex_lock(&g_session.input_lock);
+        if (g_session.input_client_fd >= 0) close(g_session.input_client_fd);
+        g_session.input_client_fd = fd; /* 新连接替换旧连接 */
+        pthread_mutex_unlock(&g_session.input_lock);
+    }
+    return NULL;
 }
 
+/* ---------- JNI 工具 ---------- */
+static void jstr(JNIEnv *env, jstring s, char *buf, size_t len) {
+    if (!s) { buf[0] = '\0'; return; }
+    const char *c = (*env)->GetStringUTFChars(env, s, NULL);
+    snprintf(buf, len, "%s", c ? c : "");
+    if (c) (*env)->ReleaseStringUTFChars(env, s, c);
+}
+
+/* ---------- JNI: 阶段 5 私有 Binder ---------- */
 JNIEXPORT jboolean JNICALL
 Java_com_tidebox_vm_nativeapi_TideNative_binderReady(JNIEnv *env, jclass cls, jstring instanceDir) {
     (void)env; (void)cls;
+    session_ensure();
     char dir[512];
-    jstring_to_c(env, instanceDir, dir, sizeof(dir));
-    if (atomic_load(&g_binder.ready)) return JNI_TRUE;
-    return binder_domain_start(dir) == 0 ? JNI_TRUE : JNI_FALSE;
+    jstr(env, instanceDir, dir, sizeof(dir));
+    pthread_mutex_lock(&g_session.state_lock);
+    if (!g_session.binder) g_session.binder = tide_binder_new();
+    pthread_mutex_unlock(&g_session.state_lock);
+    if (!g_session.binder) { diag_append("binder registry alloc failed"); return JNI_FALSE; }
+
+    /* 预置几个私有服务（实例内，不注册到宿主 servicemanager） */
+    tide_binder_add_service(g_session.binder, "tide.private.property", 0);
+    tide_binder_add_service(g_session.binder, "tide.private.graphics", 0);
+    tide_binder_add_service(g_session.binder, "tide.private.input", 0);
+    tide_binder_add_service(g_session.binder, "tide.private.device", 0);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "private binder domain ready: %d services, dir=%s",
+             tide_binder_count(g_session.binder), dir);
+    diag_append(msg);
+    return JNI_TRUE;
 }
 
+/* ---------- JNI: 阶段 6-8 启动 ---------- */
 JNIEXPORT jboolean JNICALL
 Java_com_tidebox_vm_nativeapi_TideNative_startServer(
-        JNIEnv *env, jclass cls,
-        jstring instanceDir, jstring systemRoot, jstring propertyFile,
-        jstring linkerConfig, jstring gpuSocket, jstring inputSocket) {
+        JNIEnv *env, jclass cls, jstring instanceDir, jstring systemRoot,
+        jstring propertyFile, jstring linkerConfig, jstring gpuSocket, jstring inputSocket) {
     (void)cls;
+    session_ensure();
     char dir[512], root[512], prop[512], linker[512], gpu[512], input[512];
-    jstring_to_c(env, instanceDir, dir, sizeof(dir));
-    jstring_to_c(env, systemRoot, root, sizeof(root));
-    jstring_to_c(env, propertyFile, prop, sizeof(prop));
-    jstring_to_c(env, linkerConfig, linker, sizeof(linker));
-    jstring_to_c(env, gpuSocket, gpu, sizeof(gpu));
-    jstring_to_c(env, inputSocket, input, sizeof(input));
+    jstr(env, instanceDir, dir, sizeof(dir));
+    jstr(env, systemRoot, root, sizeof(root));
+    jstr(env, propertyFile, prop, sizeof(prop));
+    jstr(env, linkerConfig, linker, sizeof(linker));
+    jstr(env, gpuSocket, gpu, sizeof(gpu));
+    jstr(env, inputSocket, input, sizeof(input));
 
-    g_diag[0] = '\0';
-    property_reset();
-    if (property_load_file(prop) != 0) { diag_append("property load failed"); return JNI_FALSE; }
-    if (!atomic_load(&g_binder.ready) && binder_domain_start(dir) != 0) {
-        diag_append("binder domain failed");
-        return JNI_FALSE;
+    pthread_mutex_lock(&g_session.state_lock);
+    pthread_mutex_lock(&g_session.diag_lock);
+    g_session.diag[0] = '\0';
+    pthread_mutex_unlock(&g_session.diag_lock);
+
+    /* property：按序装载（调用方已保证 宿主种子文件先写、客体覆盖后写） */
+    g_session.props = tide_prop_new();
+    if (!g_session.props) { diag_append("property store alloc failed"); goto fail; }
+    int n = tide_prop_load_file(g_session.props, prop);
+    if (n < 0) { diag_append("property file load failed"); goto fail; }
+    char msg[512];
+    snprintf(msg, sizeof(msg), "loaded %d properties", n);
+    diag_append(msg);
+
+    /* binder（阶段 5 若未单独调用也在此兜底建立） */
+    if (!g_session.binder) {
+        g_session.binder = tide_binder_new();
+        if (!g_session.binder) { diag_append("binder alloc failed"); goto fail; }
+        tide_binder_add_service(g_session.binder, "tide.private.property", 0);
+        tide_binder_add_service(g_session.binder, "tide.private.graphics", 0);
+        tide_binder_add_service(g_session.binder, "tide.private.input", 0);
+        tide_binder_add_service(g_session.binder, "tide.private.device", 0);
     }
 
-    /* 图形/输入端点：宿主渲染器连接后可传帧与触摸 */
-    g_gpu_fd = make_unix_server(gpu);
-    g_input_fd = make_unix_server(input);
-    diag_append("gpu/input endpoints created");
+    /* 阶段 7：gpu/input socket 端点 + 帧监听线程 */
+    g_session.gpu_listen_fd = make_unix_server(gpu);
+    g_session.input_listen_fd = make_unix_server(input);
+    if (g_session.gpu_listen_fd < 0 || g_session.input_listen_fd < 0) {
+        diag_append("gpu/input socket bind failed"); goto fail;
+    }
+    atomic_store(&g_session.gpu_thread_run, 1);
+    atomic_store(&g_session.input_thread_run, 1);
+    pthread_create(&g_session.gpu_thread, NULL, gpu_frame_loop, NULL);
+    pthread_create(&g_session.input_thread, NULL, input_accept_loop, NULL);
+    diag_append("gpu/input channels ready; frame listener + input acceptor started");
 
-    /*
-     * 拉起客体 system_server。
-     * 真实实现：设置 LD_LIBRARY_PATH/LD_PRELOAD(binder/property shim)、
-     * LD_CONFIG_FILE(linker namespace)、属性环境，然后 exec app_process64。
-     * 这里用 fork + execlp 演示生命周期；产物缺失时明确失败，不伪造成功。
-     */
-    char app_process[768];
+    /* 阶段 8：设备桥端点 */
+    for (int i = 0; i < TIDE_DEV_COUNT; i++) {
+        char path[600];
+        if (tide_device_socket(dir, i, path, sizeof(path)) == 0)
+            g_session.device_listen_fd[i] = make_unix_server(path);
+    }
+    diag_append("device bridges: network/audio/sensor/battery/camera endpoints bound");
+
+    /* 阶段 6：system_server。校验客体产物，缺产物明确失败，不伪造成功 */
+    char app_process[800];
     snprintf(app_process, sizeof(app_process), "%s/bin/app_process64", root);
     if (access(app_process, X_OK) != 0) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "app_process64 not executable: %s", app_process);
-        diag_append(msg);
-        close(g_gpu_fd); close(g_input_fd);
-        g_gpu_fd = g_input_fd = -1;
-        return JNI_FALSE; /* 明确失败：没有 AOSP 客体产物就不谎报成功 */
+        char m[600];
+        snprintf(m, sizeof(m), "guest artifact missing: %s (need AOSP app_process64)", app_process);
+        diag_append(m);
+        diag_append("session ready through stage 8 endpoints; system_server requires guest AOSP build");
+        pthread_mutex_unlock(&g_session.state_lock);
+        return JNI_FALSE; /* 明确失败：阶段 6 未完成 */
     }
 
     pid_t pid = fork();
     if (pid == 0) {
         setenv("TIDE_GUEST_PROPERTY", prop, 1);
-        setenv("TIDE_GUEST_BINDER", g_binder.socket_path, 1);
+        setenv("TIDE_GUEST_LINKER", linker, 1);
         setenv("TIDE_GUEST_GPU_SOCKET", gpu, 1);
         setenv("TIDE_GUEST_INPUT_SOCKET", input, 1);
         setenv("LD_LIBRARY_PATH", root, 1);
-        /* 真实 AOSP 产物就位时，这里执行 app_process64 并带上 system_server 的类路径。
-         * 骨架阶段只做生命周期演示；上面已校验 app_process64 可执行，缺产物就返回 FALSE。 */
-        char boot_classpath[1024];
-        snprintf(boot_classpath, sizeof(boot_classpath), "-Djava.class.path=%s/framework", root);
-        execl(app_process, "app_process64", boot_classpath,
+        char classpath[1024];
+        snprintf(classpath, sizeof(classpath), "-Djava.class.path=%s/framework:%s/framework/oat/arm64", root, root);
+        execl(app_process, "app_process64", classpath,
               "com.android.server.SystemServer", (char *)NULL);
-        _exit(127); /* exec 失败：明确退出，不伪装成功 */
+        _exit(127);
     }
-    g_server_pid = pid;
-    char msg[256];
+    g_session.server_pid = pid;
     snprintf(msg, sizeof(msg), "system_server spawned pid=%d", pid);
     diag_append(msg);
+    pthread_mutex_unlock(&g_session.state_lock);
     return JNI_TRUE;
+
+fail:
+    pthread_mutex_unlock(&g_session.state_lock);
+    return JNI_FALSE;
 }
 
+/* ---------- JNI: 存活 / 诊断 / 停止 ---------- */
 JNIEXPORT jboolean JNICALL
 Java_com_tidebox_vm_nativeapi_TideNative_serverAlive(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    if (g_server_pid <= 0) return JNI_FALSE;
+    if (g_session.server_pid <= 0) return JNI_FALSE;
     int status = 0;
-    pid_t r = waitpid(g_server_pid, &status, WNOHANG);
-    if (r == 0) return JNI_TRUE; /* 仍在运行 */
-    g_server_pid = -1;
+    pid_t r = waitpid(g_session.server_pid, &status, WNOHANG);
+    if (r == 0) return JNI_TRUE;
+    g_session.server_pid = -1;
     return JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL
 Java_com_tidebox_vm_nativeapi_TideNative_diagnostics(JNIEnv *env, jclass cls) {
     (void)cls;
-    char full[16384];
-    snprintf(full, sizeof(full), "%s--- properties ---\n", g_diag);
-    pthread_mutex_lock(&g_prop_lock);
-    for (int i = 0; i < g_property_count; i++) {
+    char full[20000];
+    pthread_mutex_lock(&g_session.diag_lock);
+    snprintf(full, sizeof(full), "%s--- property snapshot ---\n", g_session.diag);
+    pthread_mutex_unlock(&g_session.diag_lock);
+    if (g_session.props) {
+        char snap[12000];
+        int n = tide_prop_snapshot(g_session.props, snap, sizeof(snap));
         size_t used = strlen(full);
-        if (used + 512 >= sizeof(full)) break;
-        snprintf(full + used, sizeof(full) - used, "%s=%s\n", g_properties[i].key, g_properties[i].value);
+        if (used + strlen(snap) < sizeof(full)) strcat(full, snap);
+        char tail[256];
+        snprintf(tail, sizeof(tail), "(total %d properties)\n", n);
+        used = strlen(full);
+        if (used + strlen(tail) < sizeof(full)) strcat(full, tail);
     }
-    pthread_mutex_unlock(&g_prop_lock);
     return (*env)->NewStringUTF(env, full);
 }
 
 JNIEXPORT void JNICALL
 Java_com_tidebox_vm_nativeapi_TideNative_stopServer(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    if (g_server_pid > 0) {
-        kill(g_server_pid, SIGTERM);
-        int status;
-        waitpid(g_server_pid, &status, 0);
-        g_server_pid = -1;
+    atomic_store(&g_session.gpu_thread_run, 0);
+    atomic_store(&g_session.input_thread_run, 0);
+    if (g_session.gpu_listen_fd >= 0) {
+        shutdown(g_session.gpu_listen_fd, SHUT_RDWR);
+        close(g_session.gpu_listen_fd);
+        g_session.gpu_listen_fd = -1;
     }
-    if (g_gpu_fd >= 0) { close(g_gpu_fd); g_gpu_fd = -1; }
-    if (g_input_fd >= 0) { close(g_input_fd); g_input_fd = -1; }
-    binder_domain_stop();
-    LOG("session stopped");
+    if (g_session.input_listen_fd >= 0) {
+        shutdown(g_session.input_listen_fd, SHUT_RDWR);
+        pthread_mutex_lock(&g_session.input_lock);
+        if (g_session.input_client_fd >= 0) { close(g_session.input_client_fd); g_session.input_client_fd = -1; }
+        pthread_mutex_unlock(&g_session.input_lock);
+    }
+    pthread_join(g_session.gpu_thread, NULL);
+    pthread_join(g_session.input_thread, NULL);
+    if (g_session.server_pid > 0) {
+        kill(g_session.server_pid, SIGTERM);
+        int st; waitpid(g_session.server_pid, &st, 0);
+        g_session.server_pid = -1;
+    }
+    if (g_session.input_listen_fd >= 0) { close(g_session.input_listen_fd); g_session.input_listen_fd = -1; }
+    for (int i = 0; i < TIDE_DEV_COUNT; i++) {
+        if (g_session.device_listen_fd[i] >= 0) { close(g_session.device_listen_fd[i]); g_session.device_listen_fd[i] = -1; }
+    }
+    tide_prop_free(g_session.props); g_session.props = NULL;
+    tide_binder_free(g_session.binder); g_session.binder = NULL;
+    diag_append("session stopped");
+}
+
+/* ---------- JNI: 阶段 5-8 真实数据回报 ---------- */
+JNIEXPORT jint JNICALL
+Java_com_tidebox_vm_nativeapi_TideNative_serviceCount(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return g_session.binder ? (jint)tide_binder_count(g_session.binder) : 0;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_tidebox_vm_nativeapi_TideNative_serviceList(JNIEnv *env, jclass cls) {
+    (void)cls;
+    char buf[4096];
+    if (g_session.binder) tide_binder_list(g_session.binder, buf, sizeof(buf));
+    else buf[0] = '\0';
+    return (*env)->NewStringUTF(env, buf);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_tidebox_vm_nativeapi_TideNative_frameSeq(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jlong)atomic_load(&g_session.frame_seq);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_tidebox_vm_nativeapi_TideNative_injectTouch(
+        JNIEnv *env, jclass cls, jint type, jint x, jint y, jint pointerId) {
+    (void)env; (void)cls;
+    pthread_mutex_lock(&g_session.input_lock);
+    int fd = g_session.input_client_fd;
+    if (fd < 0) { pthread_mutex_unlock(&g_session.input_lock); return JNI_FALSE; }
+    tide_input_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic = TIDE_INPUT_MAGIC;
+    ev.type = (uint32_t)type;
+    ev.x = x; ev.y = y;
+    ev.pointer_id = pointerId;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ev.down_time_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    ssize_t n = send(fd, &ev, sizeof(ev), MSG_NOSIGNAL);
+    pthread_mutex_unlock(&g_session.input_lock);
+    return n == (ssize_t)sizeof(ev) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_tidebox_vm_nativeapi_TideNative_deviceBridges(JNIEnv *env, jclass cls) {
+    (void)cls;
+    char buf[2048];
+    buf[0] = '\0';
+    size_t used = 0;
+    for (int i = 0; i < TIDE_DEV_COUNT; i++) {
+        int n = snprintf(buf + used, sizeof(buf) - used, "%s=%s\n",
+                         tide_device_name(i), g_session.device_listen_fd[i] >= 0 ? "bound" : "off");
+        if (n <= 0 || (size_t)n >= sizeof(buf) - used) break;
+        used += (size_t)n;
+    }
+    return (*env)->NewStringUTF(env, buf);
 }

@@ -18,12 +18,14 @@ Tide Box 在一台 Android 设备上，用**进程内私有运行时**的方式�
 | 2 | 恢复系统树 | 已实现 | 解包到私有目录，逐文件回读 SHA-256 |
 | 3 | 私有属性 | 已实现 | 按序装载属性，客体覆盖值最后写 |
 | 4 | linker 命名空间 | 已实现 | 客体库优先，Bionic/图形/媒体兼容库前置 |
-| 5 | 私有 Binder | 骨架 | 实例内 Binder 域，不碰宿主 servicemanager |
-| 6 | SystemServer | 骨架 | fork+exec `app_process64` |
-| 7 | 合成与桌面 | 骨架 | SurfaceFlinger -> gpu.sock -> SurfaceView |
-| 8 | 设备桥 | 骨架 | 网络/音频/传感器/电池代理 |
+| 5 | 私有 Binder | 已实现 | service 注册表 + handle 事务路由，不碰宿主 servicemanager |
+| 6 | SystemServer | 协议就绪 | 校验客体产物后 fork+exec `app_process64`；缺产物明确失败 |
+| 7 | 合成与桌面 | 协议就绪 | gpu.sock 帧监听（校验帧头 + 按 seq 计数）、input.sock 输入回灌 |
+| 8 | 设备桥 | 已实现 | 网络/音频/传感器/电池/相机 5 路 socket 端点 |
 
-阶段 5-8 的通信协议与生命周期在 `native/` 里有真实 C 实现，**但完整 Android 用户在真机跑通需要接入 AOSP 编译的 bionic/ART/framework 产物**。没有这些产物时，App 会明确停在阶段 4 并报告 native 未编译，不会伪造"已启动"。
+阶段 5-8 的协议实现在 `native/`（`libtide_guest.so`，CI 用 NDK 编译并打进 APK），本地自测 34 项断言全绿。
+
+**诚实边界**：`system_server` 进程的真正拉起，需要导入的 ROM 里带 AOSP 编译的 `app_process64` + `framework`（bionic/ART/framework 产物）。这类产物由集成方决定如何提供（例如基于 redroid 移植）。缺产物时 App 明确报"guest artifact missing"并停在阶段 6，绝不伪造"已启动"。阶段 7 的帧序号在未收到真实帧时显示 0，不编造帧数。
 
 ## ROM 格式（tidebox-rom/1）
 
@@ -40,13 +42,19 @@ Tide Box 不下载、不内置任何 ROM。用户用 `tools/pack` 把自己的 A
 - **APK**：push 到 `main` 触发 `.github/workflows/build-apk.yml`，在 Releases 下载 `tidebox-<run>` 的 APK。
 - **ROM**：在 Actions 手动触发 `pack-rom`，填入 GSI 直链，产物发布为 Release。
 
-## 本地工具链自测
+## 本地自测
 
 ```bash
+# GSI 打包链：造真实 ext4 镜像，跑通 识别->导出->SHA-256 清单->打包->回读
 bash tools/pack/selftest.sh
+
+# native 协议层：34 项断言（property 合并/ro 保护、Binder 路由、帧校验、SCM_RIGHTS fd 传递、设备桥）
+gcc -std=gnu11 -Wall -I native/include \
+  native/src/tide_property.c native/src/tide_binder.c \
+  native/src/tide_transport.c native/src/tide_selftest.c -o /tmp/tide_selftest && /tmp/tide_selftest
 ```
 
-会造一个真实 ext4 镜像，跑通 识别 → 导出 → SHA-256 清单 → 打包 → 回读验证，全程无需 root/真机。
+两者全程无需 root/真机。CI 每次构建都会跑 native 自测。
 
 ## 从 GSI 生成 ROM（本地）
 
@@ -65,9 +73,12 @@ python3 tools/pack/pack_rom.py out/system out/tidebox_manifest.json tidebox-rom.
 
 ```
 app/            Kotlin/Compose 层（ROM 管理、解包校验、属性/linker 生成、UI）
-native/         私有运行时 native 骨架（C，JNI 契约 + Binder/property/socket 桥）
+native/
+  include/      tide_property.h / tide_binder.h / tide_transport.h / tide_guest.h
+  src/          tide_property.c / tide_binder.c / tide_transport.c / tide_guest.c（JNI 会话）
+                tide_selftest.c（本地自测，34 项断言）
 tools/pack/     GSI -> 系统树 -> ROM 打包链（Python，本地可自测）
-.github/workflows/  CI：APK 构建发布 + ROM 打包发布
+.github/workflows/  CI：native 自测 + NDK 编译 so + APK 构建发布 + ROM 打包发布
 ```
 
 ## 说明
