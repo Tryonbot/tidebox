@@ -19,13 +19,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK + CMake
+      - name: Locate preinstalled Android NDK
+        id: ndk
         run: |
-          sdkmanager --install "ndk;26.3.11579264" "cmake;3.22.1" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_NDK_LATEST_HOME=$ANDROID_NDK_LATEST_HOME"
+          # ubuntu-latest runner 预装 NDK；取一个可用的 toolchain
+          TC=$(find "$ANDROID_HOME/ndk" "$ANDROID_NDK_LATEST_HOME" \
+                -path '*/build/cmake/android.toolchain.cmake' 2>/dev/null | head -1)
+          if [ -z "$TC" ]; then
+            echo "::error::No Android NDK toolchain found on runner"
+            exit 1
+          fi
+          echo "toolchain=$TC" >> $GITHUB_OUTPUT
+          echo "Using toolchain: $TC"
 
       - name: Native selftest (host gcc)
         run: |
@@ -38,7 +45,7 @@ jobs:
       - name: Build native lib (NDK arm64-v8a)
         run: |
           cmake -S native -B native/build \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.toolchain }}" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release
@@ -67,7 +74,7 @@ jobs:
         run: |
           unzip -l "${{ steps.apk.outputs.path }}" | grep -E 'lib/arm64-v8a/libtide_guest.so' \
             && echo "OK: libtide_guest.so packaged" \
-            || { echo "ERROR: native lib missing from APK"; exit 1; }
+            || { echo "::error::native lib missing from APK"; exit 1; }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
