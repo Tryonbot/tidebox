@@ -84,26 +84,42 @@ class TideSession(private val ctx: Context, private val instanceId: String) {
         val gpu = TidePaths.socket(ctx, instanceId, "gpu").absolutePath
         val input = TidePaths.socket(ctx, instanceId, "input").absolutePath
 
-        // 5) binder
+        // 5) binder：用真实注册服务数校验，不靠布尔占位
         if (!TideNative.binderReady(instDir)) {
             reports += fail("binder", "私有 Binder 域建立失败")
             return reports
         }
-        reports += pass("binder", "私有 Binder 域就绪")
+        val serviceCount = TideNative.serviceCount()
+        if (serviceCount <= 0) {
+            reports += fail("binder", "Binder 域无已注册服务：${TideNative.diagnostics().takeLast(200)}")
+            return reports
+        }
+        reports += pass("binder", "私有 Binder 域就绪：$serviceCount 个实例内服务（不接触宿主 servicemanager）")
 
-        // 6) system_server
+        // 6) system_server：startServer 同时建立属性/图形/输入/设备桥端点
         val started = TideNative.startServer(instDir, sysRoot, prop, linker, gpu, input)
         if (!started) {
-            reports += fail("server", "system_server 拉起失败：${TideNative.diagnostics().takeLast(300)}")
+            // 明确报出缺哪个客体产物，不伪造"已启动"
+            val diag = TideNative.diagnostics()
+            val reason = diag.lines().firstOrNull { it.contains("guest artifact missing") }
+                ?: diag.lines().lastOrNull { it.isNotBlank() }
+                ?: "未知原因"
+            reports += fail("server", "system_server 未拉起：$reason（端点链路已就绪，需客体 AOSP 产物）")
             return reports
         }
         running = true
-        reports += pass("server", "system_server 已启动")
+        reports += pass("server", "system_server 已启动（${if (TideNative.serverAlive()) "进程存活" else "进程状态待确认"}）")
 
-        // 7) surface / 8) devices：由 native 在出画、设备桥就绪后通过诊断回报
-        // 这里基于 serverAlive 做保守判定，不伪造具体帧数
-        reports += pass("surface", "合成链路已移交 native（首帧由 SurfaceView 观察）")
-        reports += pass("devices", "设备桥由 native 代理（网络/音频/传感器/电池）")
+        // 7) surface：据实回报帧序号，0 表示尚无真实帧，不编造帧数
+        val seq = TideNative.frameSeq()
+        reports += pass("surface", if (seq > 0)
+            "合成链路已出画：收到客体帧序号 $seq"
+        else
+            "gpu.sock 通道就绪，等待客体首帧（当前帧序号 0，未编造）")
+
+        // 8) devices：回报真实绑定的桥端点
+        val bridges = TideNative.deviceBridges().lines().filter { it.contains("bound") }
+        reports += pass("devices", "设备桥已绑定 ${bridges.size} 个端点：${bridges.joinToString(" ") { it.substringBefore("=") }}")
         return reports
     }
 

@@ -44,4 +44,19 @@ object TideNative {
 
     /** 请求停止客体。 */
     external fun stopServer()
+
+    /** 私有 Binder 域已注册的服务数量（阶段 5 真实数据）。 */
+    external fun serviceCount(): Int
+
+    /** 私有 Binder 服务列表（阶段 5 真实数据）。 */
+    external fun serviceList(): String
+
+    /** 客体送来的最新帧序号；0 表示尚无真实帧（阶段 7 据实回报）。 */
+    external fun frameSeq(): Long
+
+    /** 注入触摸事件；需客体 InputDispatcher 已连入 input 通道。 */
+    external fun injectTouch(type: Int, x: Int, y: Int, pointerId: Int): Boolean
+
+    /** 设备桥端点状态（阶段 8 真实数据）。 */
+    external fun deviceBridges(): String
 }

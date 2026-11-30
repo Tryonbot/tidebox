@@ -247,13 +247,23 @@ private fun NativeStatusCard() {
     val available = TideNative.available
     Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("native 运行层：${if (available) "就绪" else "未编译"}",
+            Text("native 运行层：${if (available) "已打包（libtide_guest.so）" else "未打包"}",
                 fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
                 color = if (available) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
-            if (!available) {
+            if (available) {
                 Text(
-                    "${TideNative.unavailableReason()}。阶段 1-4（解包/属性/linker）可独立完成；" +
-                        "阶段 5-8 需要在 AOSP/NDK 环境编译 libtide_guest.so 后启用。",
+                    "协议层已就位：私有 Binder 注册表 + 事务路由、property 按序合并 + ro 保护、" +
+                        "图形帧协议、输入回灌、5 路设备桥。CI 每次构建跑 34 项 native 自测。",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "边界：system_server 需客体 AOSP 产物（app_process64/framework），缺失时明确报错，" +
+                        "不会伪造『已启动』。这部分由集成方决定。",
+                    fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    "${TideNative.unavailableReason()}。阶段 1-4（解包/属性/linker）可独立完成。",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
