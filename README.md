@@ -25,7 +25,9 @@ Tide Box 在一台 Android 设备上，用**进程内私有运行时**的方式�
 
 阶段 5-8 的协议实现在 `native/`（`libtide_guest.so`，CI 用 NDK 编译并打进 APK），本地自测 34 项断言全绿。
 
-**诚实边界**：`system_server` 进程的真正拉起，需要导入的 ROM 里带 AOSP 编译的 `app_process64` + `framework`（bionic/ART/framework 产物）。这类产物由集成方决定如何提供（例如基于 redroid 移植）。缺产物时 App 明确报"guest artifact missing"并停在阶段 6，绝不伪造"已启动"。阶段 7 的帧序号在未收到真实帧时显示 0，不编造帧数。
+**关于 APEX 运行时**：Android 10+ 把 bionic/ART 放进 APEX（`.apex`/`.capex` 容器），而 GSI 的 `system.img` 里 APEX 容器位于 `system/apex/`（根目录的 `apex/` 只是空挂载点）。`tools/pack/unpack_apex.py` 会把容器展开成 `system/apex/com.android.*/` 目录树，其中 `linker64`/`libc.so`/`libart.so` 都是真实的 AOSP ARM64 二进制。打包链已集成该步骤，阶段 6 会逐项体检这些库（诊断里报 `APEX runtime: N/3 core libs present`），linker 命名空间的 search path 也指向展开目录。
+
+**诚实边界**：APEX 展开只解决了"运行时库物理就位"。客体 ELF 依赖 `/apex/com.android.runtime/...` 这类**绝对路径**，私有运行时（无 root、无真正挂载）要正确解析它们，仍需客体侧 shim 依据 `TIDE_GUEST_APEX_ROOT` 环境变量做路径重映射，或由集成方提供 linker namespace `/apex` 挂载——这部分由集成方决定。缺产物时 App 明确报"guest artifact missing"并停在阶段 6，绝不伪造"已启动"。阶段 7 的帧序号在未收到真实帧时显示 0，不编造帧数。
 
 ## ROM 格式（tidebox-rom/1）
 
@@ -45,7 +47,7 @@ Tide Box 不下载、不内置任何 ROM。用户用 `tools/pack` 把自己的 A
 ## 本地自测
 
 ```bash
-# GSI 打包链：造真实 ext4 镜像，跑通 识别->导出->SHA-256 清单->打包->回读
+# GSI 打包链：造真实 ext4 镜像 + 迷你 APEX，跑通 识别->导出->清单->打包->APEX 展开->回读
 bash tools/pack/selftest.sh
 
 # native 协议层：34 项断言（property 合并/ro 保护、Binder 路由、帧校验、SCM_RIGHTS fd 传递、设备桥）
@@ -62,6 +64,9 @@ gcc -std=gnu11 -Wall -I native/include \
 sudo apt-get install android-sdk-libsparse-utils e2fsprogs erofs-utils
 python3 tools/pack/inspect_image.py system.img kind.txt
 python3 tools/pack/export_tree.py system.img "$(cat kind.txt)" out/system
+# 展开 APEX/CAPEX -> system/apex/com.android.*/（含 bionic/ART 运行时库）
+APEX_DIR=$(find out/system -type d -path '*/system/apex' | head -1)
+python3 tools/pack/unpack_apex.py --dir "$APEX_DIR" "$APEX_DIR" --index out/apex_index.json
 python3 tools/pack/build_manifest.py out/system out/tidebox_manifest.json \
   --id android17-arm64 --name "Android 17 GSI" --api 37
 python3 tools/pack/pack_rom.py out/system out/tidebox_manifest.json tidebox-rom.zip
@@ -77,7 +82,7 @@ native/
   include/      tide_property.h / tide_binder.h / tide_transport.h / tide_guest.h
   src/          tide_property.c / tide_binder.c / tide_transport.c / tide_guest.c（JNI 会话）
                 tide_selftest.c（本地自测，34 项断言）
-tools/pack/     GSI -> 系统树 -> ROM 打包链（Python，本地可自测）
+tools/pack/     GSI -> 系统树 -> APEX 展开 -> SHA-256 清单 -> ROM 打包链（Python，本地可自测）
 .github/workflows/  CI：native 自测 + NDK 编译 so + APK 构建发布 + ROM 打包发布
 ```
 

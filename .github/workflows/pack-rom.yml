@@ -50,6 +50,21 @@ jobs:
           echo "文件数: $(find out/system -type f | wc -l)"
           du -sh out/system
 
+      - name: 展开 APEX/CAPEX 运行时（bionic/ART）
+        run: |
+          # GSI 是 system-as-root：APEX 容器在 out/system/system/apex/
+          APEX_DIR=$(find out/system -type d -path '*/system/apex' | head -1)
+          echo "APEX 容器目录: $APEX_DIR"
+          if [ -n "$APEX_DIR" ] && [ "$(find "$APEX_DIR" -maxdepth 1 -name '*.apex' -o -name '*.capex' | wc -l)" -gt 0 ]; then
+            python3 tools/pack/unpack_apex.py --dir "$APEX_DIR" "$APEX_DIR" --index out/apex_index.json
+            echo "展开后 APEX 目录数: $(find "$APEX_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+            echo "关键运行时库:"
+            ls -lh "$APEX_DIR/com.android.runtime/bin/linker64" "$APEX_DIR/com.android.runtime/lib64/bionic/libc.so" "$APEX_DIR/com.android.art/lib64/libart.so"
+          else
+            echo "未发现 APEX 容器，跳过展开"
+          fi
+          df -h /
+
       - name: 生成 SHA-256 清单
         run: |
           python3 tools/pack/build_manifest.py out/system out/tidebox_manifest.json \
