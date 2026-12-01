@@ -265,13 +265,43 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
         return JNI_FALSE; /* 明确失败：阶段 6 未完成 */
     }
 
+    /* APEX 运行时体检：GSI 把 bionic/ART 放进 APEX，展开后应位于
+     * <root>/apex/com.android.runtime 与 <root>/apex/com.android.art（system-as-root
+     * 下即 <root>/system/apex/...）。逐项检查关键库，如实记录，缺什么报什么。*/
+    char apex_root[600];
+    snprintf(apex_root, sizeof(apex_root), "%s/apex", root);
+    if (access(apex_root, X_OK) != 0) {
+        snprintf(apex_root, sizeof(apex_root), "%s/system/apex", root);
+    }
+    const char *rt_libs[] = {
+        "com.android.runtime/bin/linker64",
+        "com.android.runtime/lib64/bionic/libc.so",
+        "com.android.art/lib64/libart.so",
+    };
+    int apex_ok = 0;
+    for (unsigned i = 0; i < sizeof(rt_libs) / sizeof(rt_libs[0]); i++) {
+        char p[900];
+        snprintf(p, sizeof(p), "%s/%s", apex_root, rt_libs[i]);
+        if (access(p, R_OK) == 0) apex_ok++;
+        else { char m[960]; snprintf(m, sizeof(m), "apex runtime missing: %s", rt_libs[i]); diag_append(m); }
+    }
+    char am[600];
+    snprintf(am, sizeof(am), "APEX runtime: %d/3 core libs present at %s", apex_ok, apex_root);
+    diag_append(am);
+
     pid_t pid = fork();
     if (pid == 0) {
         setenv("TIDE_GUEST_PROPERTY", prop, 1);
         setenv("TIDE_GUEST_LINKER", linker, 1);
         setenv("TIDE_GUEST_GPU_SOCKET", gpu, 1);
         setenv("TIDE_GUEST_INPUT_SOCKET", input, 1);
-        setenv("LD_LIBRARY_PATH", root, 1);
+        setenv("TIDE_GUEST_APEX_ROOT", apex_root, 1);  /* 客体 shim 据此重映射 /apex */
+        /* 把 APEX 运行时库目录前置到 LD_LIBRARY_PATH，bionic 优先于宿主库 */
+        char ldpath[1400];
+        snprintf(ldpath, sizeof(ldpath),
+                 "%s/com.android.runtime/lib64/bionic:%s/com.android.art/lib64:%s/lib64:%s",
+                 apex_root, apex_root, root, root);
+        setenv("LD_LIBRARY_PATH", ldpath, 1);
         /* framework 路径同样兼容两种布局 */
         char fwdir[800];
         snprintf(fwdir, sizeof(fwdir), "%s/framework", root);
