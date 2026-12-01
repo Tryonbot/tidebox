@@ -55,7 +55,7 @@ jobs:
           # GSI 是 system-as-root：APEX 容器在 out/system/system/apex/
           APEX_DIR=$(find out/system -type d -path '*/system/apex' | head -1)
           echo "APEX 容器目录: $APEX_DIR"
-          if [ -n "$APEX_DIR" ] && [ "$(find "$APEX_DIR" -maxdepth 1 -name '*.apex' -o -name '*.capex' | wc -l)" -gt 0 ]; then
+          if [ -n "$APEX_DIR" ] && [ "$(find "$APEX_DIR" -maxdepth 1 \( -name '*.apex' -o -name '*.capex' \) | wc -l)" -gt 0 ]; then
             python3 tools/pack/unpack_apex.py --dir "$APEX_DIR" "$APEX_DIR" --index out/apex_index.json
             echo "展开后 APEX 目录数: $(find "$APEX_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l)"
             echo "关键运行时库:"
