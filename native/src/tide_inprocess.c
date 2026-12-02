@@ -69,6 +69,17 @@ static const char *kArtDeps[] = {
     "com.android.runtime/lib64/bionic/libm.so",
 };
 
+/* libart.so 的 DT_NEEDED 里属于客体 APEX 的库（相对 com.android.art/lib64/）。
+ * 顺序按依赖拓扑：底层通用库在前，ART 核心在后。
+ * 注意：libc/libm/libdl/libdl_android 由 runtime APEX 的 bionic 提供，绝不能加载
+ * 客体版本（会与宿主 bionic 双实例冲突）；liblog/libz/heapprofd 由宿主提供。
+ * 这里只列 ART 专属库，bionic 基础库和宿主公共库都留给已加载的宿主 namespace。 */
+static const char *kGuestArtLibs[] = {
+    "libartpalette.so", "libbase.so", "libc++.so", "liblz4.so", "liblzma.so",
+    "libsigchain.so", "libunwindstack.so", "libartbase.so", "libprofile.so",
+    "libnativebridge.so", "libnativeloader.so", "libdexfile.so",
+};
+
 static void diagf(void (*diag)(const char *, void *), void *opaque, const char *fmt, ...) {
     char buf[1024];
     va_list ap;
@@ -106,22 +117,44 @@ int tide_inprocess_boot(
     }
 
     /* 2) dlopen 客体 libart.so。
-     * Android 上优先用 android_dlopen_ext + 独立 namespace 隔离宿主同名库。
-     * 这两个符号是 hidden API，通过 dlsym 从 libdl.so 运行时解析（NDK 头不声明）。
-     * 解析不到或失败时回退标准 dlopen，并如实标注冲突风险。 */
+     *
+     * 客体 libart.so 的 DT_NEEDED 全是 SONAME 裸名（libartbase.so / libc++.so...）。
+     * 标准 dlopen 只在宿主 namespace 的搜索路径里找这些名字，而客体专属库在 APEX
+     * 内、不在宿主路径上 —— 这正是上次 "libartbase.so not found" 的根因。
+     *
+     * 两条可行路径：
+     *  A) 独立 linker namespace：把 default_library_path 指向客体 ART 的 lib64 目录，
+     *     让裸名 DT_NEEDED 从客体库解析；bionic 基础库与 liblog/libz 仍走宿主公共库。
+     *  B) 兜底预加载：namespace API 拿不到时，按依赖顺序用绝对路径 RTLD_GLOBAL
+     *     预加载客体专属库，使其 SONAME 进入全局表，再 dlopen libart.so 即可解析。
+     *
+     * namespace API 是 bionic 导出符号，优先从 libdl.so 句柄取，RTLD_DEFAULT 兜底。 */
     void *handle = NULL;
     const char *dlerr = NULL;
+    char artdir[1200];
+    snprintf(artdir, sizeof(artdir), "%s/com.android.art/lib64", apex_root);
 #ifdef __ANDROID__
-    create_namespace_fn p_create_ns =
+    /* 先从 libdl.so 句柄取（bionic 的 dl 族符号都在这里），再试 RTLD_DEFAULT */
+    void *dlh = dlopen("libdl.so", RTLD_NOW | RTLD_LOCAL);
+    create_namespace_fn p_create_ns = dlh
+        ? (create_namespace_fn)dlsym(dlh, "android_create_namespace") : NULL;
+    android_dlopen_ext_fn p_dlopen_ext = dlh
+        ? (android_dlopen_ext_fn)dlsym(dlh, "android_dlopen_ext") : NULL;
+    if (!p_create_ns) p_create_ns =
         (create_namespace_fn)dlsym(RTLD_DEFAULT, "android_create_namespace");
-    android_dlopen_ext_fn p_dlopen_ext =
+    if (!p_dlopen_ext) p_dlopen_ext =
         (android_dlopen_ext_fn)dlsym(RTLD_DEFAULT, "android_dlopen_ext");
+    diagf(diag, opaque, "inproc: namespace API create_ns=%s dlopen_ext=%s",
+          p_create_ns ? "ok" : "null", p_dlopen_ext ? "ok" : "null");
+
     if (p_create_ns && p_dlopen_ext) {
+        /* REGULAR namespace（非 ISOLATED）：default_library_path 指向客体 ART 库目录，
+         * 同时继承宿主公共库（liblog/libz/bionic），避免客体专属库找不到宿主依赖。 */
         android_namespace_t *ns = p_create_ns(
                 "tide_guest_art",
-                NULL,                       /* ld_library_path: 用默认 */
-                apex_root,                  /* default_library_path: 客体 APEX 根 */
-                TIDE_NS_ISOLATED,
+                artdir,                     /* ld_library_path: 客体 ART 库目录 */
+                artdir,                     /* default_library_path: 同上 */
+                0u,                         /* REGULAR：可见宿主公共库 */
                 NULL, NULL);
         if (ns) {
             android_dlextinfo_t info;
@@ -130,23 +163,46 @@ int tide_inprocess_boot(
             info.library_namespace = ns;
             handle = p_dlopen_ext(artpath, RTLD_NOW | RTLD_LOCAL, &info);
             if (!handle) dlerr = dlerror();
-            diagf(diag, opaque, "inproc: android_dlopen_ext(isolated ns) %s",
-                  handle ? "成功" : (dlerr ? dlerr : "失败"));
+            diagf(diag, opaque, "inproc: android_dlopen_ext(ns, path=%s) %s",
+                  artdir, handle ? "成功" : (dlerr ? dlerr : "失败"));
         } else {
-            D("inproc: android_create_namespace 返回空，回退标准 dlopen");
+            D("inproc: android_create_namespace 返回空，改走预加载兜底");
         }
     } else {
-        D("inproc: hidden API 不可解析，回退标准 dlopen（可能与宿主同名库冲突）");
+        D("inproc: namespace API 不可用，改走预加载兜底");
     }
 #endif
+    /* 兜底 B：绝对路径 RTLD_GLOBAL 预加载客体专属库。
+     * 跳过 bionic 基础库（libc/libm/libdl/libdl_android）与宿主公共库，
+     * 只加载 ART 专属库，让它们的 SONAME 进入全局解析表。 */
     if (!handle) {
+        int preloaded = 0;
+        for (unsigned i = 0; i < sizeof(kGuestArtLibs) / sizeof(kGuestArtLibs[0]); i++) {
+            char p[1400];
+            snprintf(p, sizeof(p), "%s/%s", artdir, kGuestArtLibs[i]);
+            FILE *fp = fopen(p, "rb");
+            if (!fp) {
+                diagf(diag, opaque, "inproc: 预加载跳过（不存在）%s", kGuestArtLibs[i]);
+                continue;
+            }
+            fclose(fp);
+            void *h = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
+            if (h) preloaded++;
+            else {
+                const char *e = dlerror();
+                diagf(diag, opaque, "inproc: 预加载 %s 失败: %s",
+                      kGuestArtLibs[i], e ? e : "未知");
+            }
+        }
+        diagf(diag, opaque, "inproc: 客体库预加载 %d/%u",
+              preloaded, (unsigned)(sizeof(kGuestArtLibs) / sizeof(kGuestArtLibs[0])));
         handle = dlopen(artpath, RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
             dlerr = dlerror();
-            diagf(diag, opaque, "inproc: dlopen 失败: %s", dlerr ? dlerr : "未知");
+            diagf(diag, opaque, "inproc: dlopen(预加载后) 失败: %s", dlerr ? dlerr : "未知");
             return 0;
         }
-        D("inproc: 标准 dlopen 成功（注意：可能与宿主同名库冲突）");
+        D("inproc: libart.so 经预加载兜底载入（客体库与宿主 bionic 混用，仍有 ABI 风险）");
     } else {
         D("inproc: 客体 libart.so 已载入独立 namespace");
     }
