@@ -10,10 +10,15 @@ android {
 
     defaultConfig {
         applicationId = "com.tidebox.vm"
-        minSdk = 29
-        targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0-native"
+        // W^X 验证：Android 10 (API 29) 起对 targetSdk>=29 的 untrusted_app
+        // 禁止 execve app_data_file（我们解包 ROM 的 filesDir 即此标签），
+        // 报 errno=13。targetSdk<=28 落在 untrusted_app_27 域，
+        // 该域保留 app_data_file:file execute_no_trans 权限（Termux 同理）。
+        // 仅用于验证 execve 通道是否可通，非最终方案。
+        minSdk = 28
+        targetSdk = 28
+        versionCode = 5
+        versionName = "0.5.0-target28-wx"
         ndk { abiFilters += "arm64-v8a" }
     }
 
