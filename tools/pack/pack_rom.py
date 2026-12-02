@@ -62,8 +62,12 @@ def main() -> int:
                     # zip 里用文件存符号链接目标，清单的 k=link 标记让 App 侧还原
                     zf.writestr(norm_info(arc, 0o120777), os.readlink(full))
                 elif os.path.isfile(full):
+                    # 保留源文件执行位：bin/xbin/sbin/apex 下的 ELF（app_process64、
+                    # linker64 等）必须是 0755，否则解包后 native access(X_OK) 失败。
+                    st = os.stat(full)
+                    mode = 0o100755 if (st.st_mode & 0o111) else 0o100644
                     with open(full, "rb") as fh:
-                        zf.writestr(norm_info(arc, 0o100644), fh.read())
+                        zf.writestr(norm_info(arc, mode), fh.read())
                     count += 1
     size = os.path.getsize(args.out)
     print("ROM 打包完成：%d 个文件 / %.1f MB" % (count, size / 1048576.0))

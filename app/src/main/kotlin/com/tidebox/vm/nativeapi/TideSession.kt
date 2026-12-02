@@ -101,10 +101,12 @@ class TideSession(private val ctx: Context, private val instanceId: String) {
         if (!started) {
             // 明确报出缺哪个客体产物，不伪造"已启动"
             val diag = TideNative.diagnostics()
-            val reason = diag.lines().firstOrNull { it.contains("guest artifact missing") }
-                ?: diag.lines().lastOrNull { it.isNotBlank() }
+            val reason = diag.lines().firstOrNull {
+                it.contains("guest artifact missing") || it.contains("exec failed") ||
+                    it.contains("chmod failed") || it.contains("exec status pipe failed")
+            } ?: diag.lines().lastOrNull { it.isNotBlank() }
                 ?: "未知原因"
-            reports += fail("server", "system_server 未拉起：$reason（端点链路已就绪，需客体 AOSP 产物）")
+            reports += fail("server", "system_server 未拉起：$reason（端点链路已就绪）")
             return reports
         }
         running = true

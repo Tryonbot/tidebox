@@ -127,8 +127,15 @@ class RomUnpacker(
     }
 
     private fun applyMode(rel: String, f: File) {
-        val exec = rel.startsWith("bin/") || rel.startsWith("xbin/") || rel.startsWith("sbin/") ||
-            rel.startsWith("lib64/") || rel.endsWith(".so")
+        // normalize() 只剥掉最外层 system/；system-as-root GSI 里可执行文件位于
+        // system/bin/、system/xbin/、system/apex/<name>/bin/ 等更深层路径，
+        // 因此按"路径片段"判断而非仅看前缀，避免把 app_process64/linker64
+        // 误设成 0644（缺执行位会导致 native 报"客体产物缺失"）。
+        val segs = rel.split('/')
+        val inExecDir = segs.any { it == "bin" || it == "xbin" || it == "sbin" }
+        val exec = inExecDir || rel.endsWith(".so") ||
+            segs.lastOrNull()?.let { it == "app_process" || it == "app_process32" ||
+                it == "app_process64" || it == "linker" || it == "linker64" } == true
         try {
             Os.chmod(f.absolutePath, if (exec) 0b111101101 else 0b110100100) // 0755 / 0644
         } catch (_: Throwable) {

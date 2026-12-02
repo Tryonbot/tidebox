@@ -250,19 +250,33 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
      * 兼容两种系统树布局：
      *   - 传统：systemRoot/bin/app_process64
      *   - system-as-root（标准 GSI）：systemRoot/system/bin/app_process64
+     *
+     * 关键修复：ROM zip 由 tools/pack 打包时统一按 0644 写入，解包落到
+     * app 私有目录后可执行文件不带 +x。这里用 F_OK 判断"文件是否存在"，
+     * 存在即就地 chmod 0755 补齐执行位（app 对自己的 filesDir 有所有权），
+     * 避免把"权限位丢失"误判成"客体产物缺失"。只有文件真的不存在才报错。
      */
     char app_process[800];
     snprintf(app_process, sizeof(app_process), "%s/bin/app_process64", root);
-    if (access(app_process, X_OK) != 0) {
+    if (access(app_process, F_OK) != 0) {
         snprintf(app_process, sizeof(app_process), "%s/system/bin/app_process64", root);
     }
-    if (access(app_process, X_OK) != 0) {
+    if (access(app_process, F_OK) != 0) {
         char m[600];
         snprintf(m, sizeof(m), "guest artifact missing: %s (need AOSP app_process64)", app_process);
         diag_append(m);
         diag_append("session ready through stage 8 endpoints; system_server requires guest AOSP build");
         pthread_mutex_unlock(&g_session.state_lock);
         return JNI_FALSE; /* 明确失败：阶段 6 未完成 */
+    }
+    if (access(app_process, X_OK) != 0) {
+        if (chmod(app_process, 0755) == 0) {
+            diag_append("app_process64: restored exec bit (0644 -> 0755) from unpacked ROM");
+        } else {
+            char m[600];
+            snprintf(m, sizeof(m), "app_process64: chmod failed: %s", strerror(errno));
+            diag_append(m);
+        }
     }
 
     /* APEX 运行时体检：GSI 把 bionic/ART 放进 APEX，展开后应位于
@@ -282,15 +296,32 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
     for (unsigned i = 0; i < sizeof(rt_libs) / sizeof(rt_libs[0]); i++) {
         char p[900];
         snprintf(p, sizeof(p), "%s/%s", apex_root, rt_libs[i]);
-        if (access(p, R_OK) == 0) apex_ok++;
-        else { char m[960]; snprintf(m, sizeof(m), "apex runtime missing: %s", rt_libs[i]); diag_append(m); }
+        if (access(p, F_OK) == 0) {
+            apex_ok++;
+            /* linker64 是 ELF 解释器，同样需要执行位；解包丢 +x 时补齐 */
+            if (access(p, X_OK) != 0) (void)chmod(p, 0755);
+        } else {
+            char m[960]; snprintf(m, sizeof(m), "apex runtime missing: %s", rt_libs[i]); diag_append(m);
+        }
     }
     char am[600];
     snprintf(am, sizeof(am), "APEX runtime: %d/3 core libs present at %s", apex_ok, apex_root);
     diag_append(am);
 
+    /* 用 CLOEXEC pipe 回传子进程 exec 的真实结果：
+     * 父进程读不到字节（EOF，写端随 exec 成功自动关闭）= exec 成功；
+     * 读到 4 字节 errno = exec 失败。彻底消除"fork 成功就报已启动"的伪成功。 */
+    int exec_pipe[2];
+    if (pipe(exec_pipe) != 0) {
+        diag_append("exec status pipe failed");
+        pthread_mutex_unlock(&g_session.state_lock);
+        return JNI_FALSE;
+    }
+    fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
+
     pid_t pid = fork();
     if (pid == 0) {
+        close(exec_pipe[0]);
         setenv("TIDE_GUEST_PROPERTY", prop, 1);
         setenv("TIDE_GUEST_LINKER", linker, 1);
         setenv("TIDE_GUEST_GPU_SOCKET", gpu, 1);
@@ -310,10 +341,26 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
         snprintf(classpath, sizeof(classpath), "-Djava.class.path=%s:%s/oat/arm64", fwdir, fwdir);
         execl(app_process, "app_process64", classpath,
               "com.android.server.SystemServer", (char *)NULL);
+        int e = errno;
+        ssize_t ignored = write(exec_pipe[1], &e, sizeof(e));
+        (void)ignored;
         _exit(127);
     }
+    close(exec_pipe[1]);
+    int exec_errno = 0;
+    ssize_t got = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+    close(exec_pipe[0]);
+    if (got > 0) {
+        int st; waitpid(pid, &st, 0);
+        char m[600];
+        snprintf(m, sizeof(m), "system_server exec failed (errno=%d: %s): %s",
+                 exec_errno, strerror(exec_errno), app_process);
+        diag_append(m);
+        pthread_mutex_unlock(&g_session.state_lock);
+        return JNI_FALSE; /* exec 真实失败，明确回报，不伪造 */
+    }
     g_session.server_pid = pid;
-    snprintf(msg, sizeof(msg), "system_server spawned pid=%d", pid);
+    snprintf(msg, sizeof(msg), "system_server spawned pid=%d (exec confirmed)", pid);
     diag_append(msg);
     pthread_mutex_unlock(&g_session.state_lock);
     return JNI_TRUE;
