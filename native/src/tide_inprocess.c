@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <unistd.h>   /* close() — NDK/Clang 严格 C11 下必须显式声明 */
 
 /* 注意：android_create_namespace / android_dlopen_ext 的 namespace 参数是
  * hidden API，NDK 头文件 <android/dlext.h> 并不声明它们。为让 NDK 顺利编译，
