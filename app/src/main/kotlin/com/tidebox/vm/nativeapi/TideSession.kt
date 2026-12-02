@@ -99,12 +99,22 @@ class TideSession(private val ctx: Context, private val instanceId: String) {
         // 6) system_server：startServer 同时建立属性/图形/输入/设备桥端点
         val started = TideNative.startServer(instDir, sysRoot, prop, linker, gpu, input)
         if (!started) {
-            // 明确报出缺哪个客体产物，不伪造"已启动"
+            // diagnostics() 末尾固定附加 property 快照，其最后一行形如 "(total N properties)"，
+            // 那不是失败原因。真正的失败标记在 "--- property snapshot ---" 之前的 native 诊断段，
+            // 进程内兼容层用 "inproc:" 前缀，fork+exec 旧式用 "exec failed" 等关键词。
             val diag = TideNative.diagnostics()
-            val reason = diag.lines().firstOrNull {
+            val core = diag.substringBefore("--- property snapshot ---")
+            val reason = core.lines().firstOrNull {
+                it.contains("inproc:") && (
+                    it.contains("失败") || it.contains("冲突") || it.contains("终止") ||
+                    it.contains("不足") || it.contains("无法") || it.contains("回退") ||
+                    it.contains("结论") || it.contains("未完成")
+                )
+            } ?: core.lines().firstOrNull {
                 it.contains("guest artifact missing") || it.contains("exec failed") ||
-                    it.contains("chmod failed") || it.contains("exec status pipe failed")
-            } ?: diag.lines().lastOrNull { it.isNotBlank() }
+                    it.contains("chmod failed") || it.contains("exec status pipe failed") ||
+                    it.contains("failed") || it.contains("missing") || it.contains("alloc failed")
+            } ?: core.lines().lastOrNull { it.isNotBlank() }
                 ?: "未知原因"
             reports += fail("server", "system_server 未拉起：$reason（端点链路已就绪）")
             return reports
@@ -124,6 +134,9 @@ class TideSession(private val ctx: Context, private val instanceId: String) {
         reports += pass("devices", "设备桥已绑定 ${bridges.size} 个端点：${bridges.joinToString(" ") { it.substringBefore("=") }}")
         return reports
     }
+
+    /** 完整 native 诊断全文（含 inproc 全序列 + property 快照），供 UI 逐行呈现真实卡点。 */
+    fun nativeDiagnostics(): String = if (TideNative.available) TideNative.diagnostics() else ""
 
     fun stop() {
         if (TideNative.available && running) TideNative.stopServer()

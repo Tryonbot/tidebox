@@ -84,7 +84,7 @@ fun TideBoxHome() {
     }
     var pickedUri by remember { mutableStateOf<Uri?>(null) }
 
-    fun log(line: String) { ui = ui.copy(logs = (ui.logs + line).takeLast(80)) }
+    fun log(line: String) { ui = ui.copy(logs = (ui.logs + line).takeLast(240)) }
 
     fun selectRom(entry: RomRegistry.Entry) {
         ui = ui.copy(
@@ -210,6 +210,11 @@ fun TideBoxHome() {
                                 if (prep.all { it.ok }) {
                                     val launch = withContext(Dispatchers.IO) { session.launch(manifest) }
                                     launch.forEach { log("${it.code}: ${if (it.ok) "✓" else "✗"} ${it.message}") }
+                                    // 逐行展开 native 诊断：进程内层的 inproc: 全序列在此可见，
+                                    // 不再让 property 快照尾部冒充失败原因。
+                                    session.nativeDiagnostics().lines()
+                                        .filter { it.isNotBlank() && !it.startsWith("---") }
+                                        .forEach { log("  | $it") }
                                     ui = ui.copy(completed = session.completed(), busy = false)
                                 } else {
                                     ui = ui.copy(completed = session.completed(), busy = false)
@@ -332,7 +337,7 @@ private fun LogCard(logs: List<String>, onClear: () -> Unit) {
             Text("运行日志", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             TextButton(onClick = onClear) { Text("清空", fontSize = 12.sp) }
         }
-        logs.takeLast(40).forEach { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        logs.takeLast(240).forEach { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
 }
 
