@@ -15,6 +15,7 @@
 #include "tide_property.h"
 #include "tide_binder.h"
 #include "tide_transport.h"
+#include "tide_inprocess.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,12 @@ static int g_pass = 0, g_fail = 0;
     if (cond) { printf("  [PASS] %s\n", name); g_pass++; } \
     else { printf("  [FAIL] %s\n", name); g_fail++; } \
 } while (0)
+
+static void tide_selftest_diag(const char *line, void *opaque) {
+    (void)line;
+    int *n = (int *)opaque;
+    if (n) (*n)++;
+}
 
 static int g_listen_events = 0;
 static void on_prop_change(const char *key, const char *value, void *opaque) {
@@ -149,6 +156,16 @@ int main(void) {
         tide_device_socket("/data/tide/inst1", TIDE_DEV_AUDIO, path, sizeof(path));
         CHECK(strcmp(path, "/data/tide/inst1/dev-audio.sock") == 0, "设备 socket 路径正确");
         CHECK(tide_device_socket("/x", TIDE_DEV_COUNT, path, sizeof(path)) == -1, "非法设备类型被拒");
+    }
+
+    printf("\n== T6 进程内兼容层诊断链（不崩溃 / 不伪造）==\n");
+    {
+        static int diag_lines = 0;
+        /* 空 APEX：必须如实失败，且回调拿到诊断行 */
+        int r = tide_inprocess_boot("/tmp/tide_nonexistent_apex_for_selftest", "/tmp/fw",
+                                    tide_selftest_diag, &diag_lines);
+        CHECK(r == 0, "空 APEX 如实失败（不伪造成功）");
+        CHECK(diag_lines > 0, "诊断回调收到输出行");
     }
 
     printf("\n========== 结果: %d PASS / %d FAIL ==========\n", g_pass, g_fail);

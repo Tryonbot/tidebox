@@ -13,6 +13,7 @@ add_library(tide_guest SHARED
         src/tide_property.c
         src/tide_binder.c
         src/tide_transport.c
+        src/tide_inprocess.c
         src/tide_guest.c)
 
 target_include_directories(tide_guest PRIVATE include)

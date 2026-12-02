@@ -47,6 +47,7 @@ import com.tidebox.vm.core.BootSequence
 import com.tidebox.vm.core.TidePaths
 import com.tidebox.vm.data.RomImporter
 import com.tidebox.vm.data.RomManifest
+import com.tidebox.vm.data.RomRegistry
 import com.tidebox.vm.data.RomUnpacker
 import com.tidebox.vm.nativeapi.TideNative
 import com.tidebox.vm.nativeapi.TideSession
@@ -68,6 +69,8 @@ private data class UiState(
     val completed: Set<String> = emptySet(),
     val logs: List<String> = emptyList(),
     val busy: Boolean = false,
+    /** 从磁盘恢复的已导入 ROM 列表（跨 Activity 重建/覆盖安装仍存在）。 */
+    val imported: List<RomRegistry.Entry> = emptyList(),
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -75,10 +78,22 @@ private data class UiState(
 fun TideBoxHome() {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    var ui by remember { mutableStateOf(UiState()) }
+    // 磁盘是唯一可信来源：Activity 重建/覆盖安装后仍能从 filesDir 恢复。
+    var ui by remember {
+        mutableStateOf(UiState(imported = RomRegistry.load(ctx)))
+    }
     var pickedUri by remember { mutableStateOf<Uri?>(null) }
 
     fun log(line: String) { ui = ui.copy(logs = (ui.logs + line).takeLast(80)) }
+
+    fun selectRom(entry: RomRegistry.Entry) {
+        ui = ui.copy(
+            manifest = entry.manifest,
+            unpacked = entry.unpacked,
+            completed = emptySet(),
+        )
+        log("已恢复 ROM：${entry.manifest.id} · 系统树${if (entry.unpacked) "已就位" else "未解包"}")
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) { log("已取消选择"); return@rememberLauncherForActivityResult }
@@ -90,7 +105,17 @@ fun TideBoxHome() {
             try {
                 val scan = withContext(Dispatchers.IO) { RomImporter { ctx.contentResolver.openInputStream(it) }.scan(uri) }
                 log("体检：${scan.manifest.summary()} · zip 条目 ${scan.entryCountInZip}")
-                ui = ui.copy(manifest = scan.manifest, unpacked = false, completed = emptySet(), busy = false)
+                // 清单落盘：这是跨启动恢复的关键，不再只留在内存里。
+                withContext(Dispatchers.IO) { RomRegistry.persist(ctx, scan.manifest, scan.rawJson) }
+                val fresh = withContext(Dispatchers.IO) { RomRegistry.load(ctx) }
+                log("已登记 ROM：${scan.manifest.id}（重启后自动恢复）")
+                ui = ui.copy(
+                    manifest = scan.manifest,
+                    unpacked = RomRegistry.isUnpacked(ctx, scan.manifest.id),
+                    completed = emptySet(),
+                    imported = fresh,
+                    busy = false,
+                )
             } catch (t: Throwable) {
                 log("入库失败：${t.message ?: t.javaClass.simpleName}")
                 ui = ui.copy(busy = false)
@@ -111,6 +136,32 @@ fun TideBoxHome() {
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            // 已导入 ROM（来自磁盘）：点一下即可恢复，无需重新选 zip / 重新导入
+            if (ui.imported.isNotEmpty()) {
+                Text("已导入的 ROM", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                ui.imported.forEach { entry ->
+                    Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(entry.manifest.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                "${entry.manifest.id} · API ${entry.manifest.apiLevel} · ${entry.manifest.summary()}",
+                                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { selectRom(entry) }, enabled = !ui.busy) {
+                                    Text("使用此 ROM", fontSize = 12.sp)
+                                }
+                                Text(
+                                    if (entry.unpacked) "系统树已就位，可直接启动" else "系统树未解包",
+                                    fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.align(Alignment.CenterVertically),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             val manifest = ui.manifest
             if (manifest == null) {
                 IntroCard(onPick = { picker.launch(arrayOf("*/*")) }, busy = ui.busy)
@@ -118,8 +169,8 @@ fun TideBoxHome() {
                 ManifestCard(manifest)
             }
 
-            // 解包按钮
-            if (manifest != null) {
+            // 解包按钮：系统树已就位时无需重复解包（避免依赖已失效的 Uri 授权）
+            if (manifest != null && !ui.unpacked) {
                 Button(
                     onClick = {
                         val u = pickedUri

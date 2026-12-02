@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tide_guest.h"
+#include "tide_inprocess.h"
 #include "tide_property.h"
 #include "tide_binder.h"
 #include "tide_transport.h"
@@ -45,6 +46,7 @@ typedef struct {
     tide_prop_store_t *props;
     tide_binder_t *binder;
     pid_t server_pid;
+    int inprocess_mode;               /* 1=客体 VM 以进程内方式就绪（无子进程） */
     int gpu_listen_fd;
     int input_listen_fd;
     int input_client_fd;              /* 客体 InputDispatcher 连入的对端 */
@@ -71,6 +73,12 @@ static void diag_append(const char *line) {
     if (remain > 0) snprintf(g_session.diag + used, remain, "%s\n", line);
     pthread_mutex_unlock(&g_session.diag_lock);
     LOG("%s", line);
+}
+
+/* 进程内兼容层的诊断回调：转发到会话 diag */
+static void inproc_diag(const char *line, void *opaque) {
+    (void)opaque;
+    diag_append(line);
 }
 
 static void session_ensure(void) {
@@ -246,38 +254,16 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
     }
     diag_append("device bridges: network/audio/sensor/battery/camera endpoints bound");
 
-    /* 阶段 6：system_server。校验客体产物，缺产物明确失败，不伪造成功。
-     * 兼容两种系统树布局：
-     *   - 传统：systemRoot/bin/app_process64
-     *   - system-as-root（标准 GSI）：systemRoot/system/bin/app_process64
+    /* 阶段 6：进程内兼容层（学 VerseBox 原理，不再 fork+exec）。
+     * fork+exec 已实测为死路：targetSdk 28 虽让 execve 通过，但客体
+     * app_process64 的 PT_INTERP=/system/bin/linker64 指向宿主 linker，且
+     * system_server 需要真实 Binder 驱动 / zygote / property service，普通
+     * App 沙箱无法提供，进程活着但永不渲染。
      *
-     * 关键修复：ROM zip 由 tools/pack 打包时统一按 0644 写入，解包落到
-     * app 私有目录后可执行文件不带 +x。这里用 F_OK 判断"文件是否存在"，
-     * 存在即就地 chmod 0755 补齐执行位（app 对自己的 filesDir 有所有权），
-     * 避免把"权限位丢失"误判成"客体产物缺失"。只有文件真的不存在才报错。
+     * 新路线：在宿主进程内 dlopen 客体 APEX 的 libart.so（独立 namespace），
+     * 解析 JNI_CreateJavaVM 创建客体 VM，用 classloader 加载客体 framework。
+     * dlopen 只需 mmap PROT_EXEC，不经 execve，从根上绕开 W^X。
      */
-    char app_process[800];
-    snprintf(app_process, sizeof(app_process), "%s/bin/app_process64", root);
-    if (access(app_process, F_OK) != 0) {
-        snprintf(app_process, sizeof(app_process), "%s/system/bin/app_process64", root);
-    }
-    if (access(app_process, F_OK) != 0) {
-        char m[600];
-        snprintf(m, sizeof(m), "guest artifact missing: %s (need AOSP app_process64)", app_process);
-        diag_append(m);
-        diag_append("session ready through stage 8 endpoints; system_server requires guest AOSP build");
-        pthread_mutex_unlock(&g_session.state_lock);
-        return JNI_FALSE; /* 明确失败：阶段 6 未完成 */
-    }
-    if (access(app_process, X_OK) != 0) {
-        if (chmod(app_process, 0755) == 0) {
-            diag_append("app_process64: restored exec bit (0644 -> 0755) from unpacked ROM");
-        } else {
-            char m[600];
-            snprintf(m, sizeof(m), "app_process64: chmod failed: %s", strerror(errno));
-            diag_append(m);
-        }
-    }
 
     /* APEX 运行时体检：GSI 把 bionic/ART 放进 APEX，展开后应位于
      * <root>/apex/com.android.runtime 与 <root>/apex/com.android.art（system-as-root
@@ -296,71 +282,36 @@ Java_com_tidebox_vm_nativeapi_TideNative_startServer(
     for (unsigned i = 0; i < sizeof(rt_libs) / sizeof(rt_libs[0]); i++) {
         char p[900];
         snprintf(p, sizeof(p), "%s/%s", apex_root, rt_libs[i]);
-        if (access(p, F_OK) == 0) {
-            apex_ok++;
-            /* linker64 是 ELF 解释器，同样需要执行位；解包丢 +x 时补齐 */
-            if (access(p, X_OK) != 0) (void)chmod(p, 0755);
-        } else {
-            char m[960]; snprintf(m, sizeof(m), "apex runtime missing: %s", rt_libs[i]); diag_append(m);
-        }
+        if (access(p, F_OK) == 0) apex_ok++;
+        else { char m[960]; snprintf(m, sizeof(m), "apex runtime missing: %s", rt_libs[i]); diag_append(m); }
     }
     char am[600];
     snprintf(am, sizeof(am), "APEX runtime: %d/3 core libs present at %s", apex_ok, apex_root);
     diag_append(am);
 
-    /* 用 CLOEXEC pipe 回传子进程 exec 的真实结果：
-     * 父进程读不到字节（EOF，写端随 exec 成功自动关闭）= exec 成功；
-     * 读到 4 字节 errno = exec 失败。彻底消除"fork 成功就报已启动"的伪成功。 */
-    int exec_pipe[2];
-    if (pipe(exec_pipe) != 0) {
-        diag_append("exec status pipe failed");
+    /* framework 目录兼容两种布局 */
+    char fwdir[800];
+    snprintf(fwdir, sizeof(fwdir), "%s/framework", root);
+    if (access(fwdir, X_OK) != 0) snprintf(fwdir, sizeof(fwdir), "%s/system/framework", root);
+    char fm[600];
+    snprintf(fm, sizeof(fm), "framework dir: %s", fwdir);
+    diag_append(fm);
+
+    /* 把宿私有属性/端点路径透传给客体 shim，供进程内框架读取 */
+    setenv("TIDE_GUEST_PROPERTY", prop, 1);
+    setenv("TIDE_GUEST_LINKER", linker, 1);
+    setenv("TIDE_GUEST_GPU_SOCKET", gpu, 1);
+    setenv("TIDE_GUEST_INPUT_SOCKET", input, 1);
+    setenv("TIDE_GUEST_APEX_ROOT", apex_root, 1);
+
+    int ok = tide_inprocess_boot(apex_root, fwdir, inproc_diag, NULL);
+    if (!ok) {
+        diag_append("in-process boot 未完成；原因见上方 inproc 诊断（未伪造成功）");
         pthread_mutex_unlock(&g_session.state_lock);
         return JNI_FALSE;
     }
-    fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
-
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(exec_pipe[0]);
-        setenv("TIDE_GUEST_PROPERTY", prop, 1);
-        setenv("TIDE_GUEST_LINKER", linker, 1);
-        setenv("TIDE_GUEST_GPU_SOCKET", gpu, 1);
-        setenv("TIDE_GUEST_INPUT_SOCKET", input, 1);
-        setenv("TIDE_GUEST_APEX_ROOT", apex_root, 1);  /* 客体 shim 据此重映射 /apex */
-        /* 把 APEX 运行时库目录前置到 LD_LIBRARY_PATH，bionic 优先于宿主库 */
-        char ldpath[1400];
-        snprintf(ldpath, sizeof(ldpath),
-                 "%s/com.android.runtime/lib64/bionic:%s/com.android.art/lib64:%s/lib64:%s",
-                 apex_root, apex_root, root, root);
-        setenv("LD_LIBRARY_PATH", ldpath, 1);
-        /* framework 路径同样兼容两种布局 */
-        char fwdir[800];
-        snprintf(fwdir, sizeof(fwdir), "%s/framework", root);
-        if (access(fwdir, X_OK) != 0) snprintf(fwdir, sizeof(fwdir), "%s/system/framework", root);
-        char classpath[1200];
-        snprintf(classpath, sizeof(classpath), "-Djava.class.path=%s:%s/oat/arm64", fwdir, fwdir);
-        execl(app_process, "app_process64", classpath,
-              "com.android.server.SystemServer", (char *)NULL);
-        int e = errno;
-        ssize_t ignored = write(exec_pipe[1], &e, sizeof(e));
-        (void)ignored;
-        _exit(127);
-    }
-    close(exec_pipe[1]);
-    int exec_errno = 0;
-    ssize_t got = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
-    close(exec_pipe[0]);
-    if (got > 0) {
-        int st; waitpid(pid, &st, 0);
-        char m[600];
-        snprintf(m, sizeof(m), "system_server exec failed (errno=%d: %s): %s",
-                 exec_errno, strerror(exec_errno), app_process);
-        diag_append(m);
-        pthread_mutex_unlock(&g_session.state_lock);
-        return JNI_FALSE; /* exec 真实失败，明确回报，不伪造 */
-    }
-    g_session.server_pid = pid;
-    snprintf(msg, sizeof(msg), "system_server spawned pid=%d (exec confirmed)", pid);
+    g_session.inprocess_mode = 1;
+    snprintf(msg, sizeof(msg), "客体运行时就绪（进程内 VM + framework，无子进程）");
     diag_append(msg);
     pthread_mutex_unlock(&g_session.state_lock);
     return JNI_TRUE;
@@ -374,6 +325,8 @@ fail:
 JNIEXPORT jboolean JNICALL
 Java_com_tidebox_vm_nativeapi_TideNative_serverAlive(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
+    /* 进程内模式：客体 VM 与宿主进程同生命周期，无子进程可 waitpid。 */
+    if (g_session.inprocess_mode) return JNI_TRUE;
     if (g_session.server_pid <= 0) return JNI_FALSE;
     int status = 0;
     pid_t r = waitpid(g_session.server_pid, &status, WNOHANG);
@@ -420,11 +373,12 @@ Java_com_tidebox_vm_nativeapi_TideNative_stopServer(JNIEnv *env, jclass cls) {
     }
     pthread_join(g_session.gpu_thread, NULL);
     pthread_join(g_session.input_thread, NULL);
-    if (g_session.server_pid > 0) {
+    if (!g_session.inprocess_mode && g_session.server_pid > 0) {
         kill(g_session.server_pid, SIGTERM);
         int st; waitpid(g_session.server_pid, &st, 0);
         g_session.server_pid = -1;
     }
+    g_session.inprocess_mode = 0;
     if (g_session.input_listen_fd >= 0) { close(g_session.input_listen_fd); g_session.input_listen_fd = -1; }
     for (int i = 0; i < TIDE_DEV_COUNT; i++) {
         if (g_session.device_listen_fd[i] >= 0) { close(g_session.device_listen_fd[i]); g_session.device_listen_fd[i] = -1; }

@@ -11,7 +11,7 @@ import java.util.zip.ZipInputStream
  * 且清单体检通过。不下载、不内置任何 ROM。
  */
 class RomImporter(private val openStream: (Uri) -> java.io.InputStream?) {
-    data class Scan(val manifest: RomManifest, val entryCountInZip: Int)
+    data class Scan(val manifest: RomManifest, val entryCountInZip: Int, val rawJson: String)
 
     fun scan(uri: Uri): Scan {
         var manifestRaw: String? = null
@@ -37,6 +37,6 @@ class RomImporter(private val openStream: (Uri) -> java.io.InputStream?) {
         require(manifest.runnable) {
             "清单体检未通过：framework=${manifest.hasFramework} bin=${manifest.hasBin}。需要完整的 Android 系统树。"
         }
-        return Scan(manifest, zipEntries)
+        return Scan(manifest, zipEntries, manifestRaw!!)
     }
 }

@@ -36,10 +36,13 @@ jobs:
 
       - name: Native selftest (host gcc)
         run: |
+          JNI_DIR="$JAVA_HOME/include"
           gcc -std=gnu11 -Wall -Wextra -I native/include \
+            -I "$JNI_DIR" -I "$JNI_DIR/linux" \
             native/src/tide_property.c native/src/tide_binder.c \
-            native/src/tide_transport.c native/src/tide_selftest.c \
-            -o /tmp/tide_selftest
+            native/src/tide_transport.c native/src/tide_inprocess.c \
+            native/src/tide_selftest.c \
+            -o /tmp/tide_selftest -ldl
           /tmp/tide_selftest
 
       - name: Build native lib (NDK arm64-v8a)
