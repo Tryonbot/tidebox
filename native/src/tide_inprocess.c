@@ -22,17 +22,39 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 
-#ifdef __ANDROID__
-#include <android/dlext.h>
-#endif
+/* 注意：android_create_namespace / android_dlopen_ext 的 namespace 参数是
+ * hidden API，NDK 头文件 <android/dlext.h> 并不声明它们。为让 NDK 顺利编译，
+ * 这里全部通过 dlsym 从 libdl.so 运行时解析，自带类型定义，不依赖私有头。 */
 
 /* JNI 函数指针类型（从客体 libart.so 动态解析，避免链接到宿主 ART 符号） */
 typedef jint (*create_vm_fn)(JavaVM **, void **, void *);
 typedef jint (*get_vms_fn)(JavaVM **, jsize, jsize *);
+
+/* bionic 扩展 dlopen 的签名（与 AOSP bionic/dlfcn.h 一致） */
+typedef void *android_namespace_t;
+typedef struct {
+    uint64_t flags;
+    void *reserved_addr;
+    size_t reserved_size;
+    int relro_fd;
+    int library_fd;
+    int64_t library_fd_offset;   /* off64_t 在 LP64 下即 int64_t */
+    android_namespace_t *library_namespace;
+} android_dlextinfo_t;
+typedef android_namespace_t *(*create_namespace_fn)(
+        const char *, const char *, const char *, uint64_t, const char *, void *);
+typedef void *(*android_dlopen_ext_fn)(const char *, int, const android_dlextinfo_t *);
+
+/* AOSP android_namespace_type_t: REGULAR=0, ISOLATED=1, SHARED=2 */
+#define TIDE_NS_ISOLATED 1u
+/* ANDROID_DLEXT_USE_NAMESPACE = 1 << 6 */
+#define TIDE_DLEXT_USE_NAMESPACE (1u << 6)
 
 #define D(msg) do { if (diag) diag(msg, opaque); } while (0)
 
@@ -84,28 +106,37 @@ int tide_inprocess_boot(
     }
 
     /* 2) dlopen 客体 libart.so。
-     * Android 上优先用 android_dlopen_ext + 独立 namespace 隔离宿主同名库；
-     * 非 Android 或 API 不支持时回退标准 dlopen（本地自测用）。 */
+     * Android 上优先用 android_dlopen_ext + 独立 namespace 隔离宿主同名库。
+     * 这两个符号是 hidden API，通过 dlsym 从 libdl.so 运行时解析（NDK 头不声明）。
+     * 解析不到或失败时回退标准 dlopen，并如实标注冲突风险。 */
     void *handle = NULL;
     const char *dlerr = NULL;
 #ifdef __ANDROID__
-    android_namespace_t *ns = android_create_namespace(
-            "tide_guest_art",
-            NULL,                       /* ld_library_path: 用默认 */
-            apex_root,                  /* default_library_path: 客体 APEX 根 */
-            ANDROID_NAMESPACE_TYPE_ISOLATED,
-            NULL, NULL);
-    if (ns) {
-        android_dlextinfo info;
-        memset(&info, 0, sizeof(info));
-        info.flags = ANDROID_DLEXT_USE_NAMESPACE;
-        info.library_namespace = ns;
-        handle = android_dlopen_ext(artpath, RTLD_NOW | RTLD_LOCAL, &info);
-        if (!handle) dlerr = dlerror();
-        diagf(diag, opaque, "inproc: android_dlopen_ext(isolated ns) %s",
-              handle ? "成功" : (dlerr ? dlerr : "失败"));
+    create_namespace_fn p_create_ns =
+        (create_namespace_fn)dlsym(RTLD_DEFAULT, "android_create_namespace");
+    android_dlopen_ext_fn p_dlopen_ext =
+        (android_dlopen_ext_fn)dlsym(RTLD_DEFAULT, "android_dlopen_ext");
+    if (p_create_ns && p_dlopen_ext) {
+        android_namespace_t *ns = p_create_ns(
+                "tide_guest_art",
+                NULL,                       /* ld_library_path: 用默认 */
+                apex_root,                  /* default_library_path: 客体 APEX 根 */
+                TIDE_NS_ISOLATED,
+                NULL, NULL);
+        if (ns) {
+            android_dlextinfo_t info;
+            memset(&info, 0, sizeof(info));
+            info.flags = TIDE_DLEXT_USE_NAMESPACE;
+            info.library_namespace = ns;
+            handle = p_dlopen_ext(artpath, RTLD_NOW | RTLD_LOCAL, &info);
+            if (!handle) dlerr = dlerror();
+            diagf(diag, opaque, "inproc: android_dlopen_ext(isolated ns) %s",
+                  handle ? "成功" : (dlerr ? dlerr : "失败"));
+        } else {
+            D("inproc: android_create_namespace 返回空，回退标准 dlopen");
+        }
     } else {
-        D("inproc: android_create_namespace 失败，回退标准 dlopen");
+        D("inproc: hidden API 不可解析，回退标准 dlopen（可能与宿主同名库冲突）");
     }
 #endif
     if (!handle) {
