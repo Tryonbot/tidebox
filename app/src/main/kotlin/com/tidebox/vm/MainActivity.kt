@@ -49,6 +49,7 @@ import com.tidebox.vm.data.RomImporter
 import com.tidebox.vm.data.RomManifest
 import com.tidebox.vm.data.RomRegistry
 import com.tidebox.vm.data.RomUnpacker
+import com.tidebox.vm.nativeapi.GuestLoaderSession
 import com.tidebox.vm.nativeapi.TideNative
 import com.tidebox.vm.nativeapi.TideSession
 import com.tidebox.vm.ui.theme.TideBoxTheme
@@ -228,6 +229,26 @@ fun TideBoxHome() {
                     enabled = !ui.busy,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("准备并启动私有运行时") }
+
+                // v2 路线：独立进程 + GSI 原生 linker64（LD_CONFIG_FILE 加载器模式）
+                Button(
+                    onClick = {
+                        scope.launch {
+                            ui = ui.copy(busy = true)
+                            try {
+                                val rs = withContext(Dispatchers.IO) {
+                                    GuestLoaderSession(ctx, manifest.id).run()
+                                }
+                                rs.forEach { log("${if (it.ok) "✓" else "✗"} ${it.message}") }
+                            } catch (t: Throwable) {
+                                log("loader 模式失败：${t.message ?: t.javaClass.simpleName}")
+                            }
+                            ui = ui.copy(busy = false)
+                        }
+                    },
+                    enabled = !ui.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("loader 模式启动（v2 · 独立进程）") }
             }
 
             // 阶段列表
