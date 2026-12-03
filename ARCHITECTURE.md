@@ -82,12 +82,29 @@ LD_PRELOAD=<客体库>:...
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 0 | 确认 GSI 版本 / AOSP tag / 环境约束 | 完成（本文档） |
-| 1 | CI 搭 AOSP bionic 源码获取 + linker 补丁 + 编译出 source-linker64 | 待办 |
-| 2 | 最小闭环：自建 linker + 独立进程 exec 客体 dalvikvm 跑通 hello dex | 待办 |
+| 1 | ~~自编 bionic linker~~ → **发现捷径：GSI 原生 linker64 已支持 LD_CONFIG_FILE，阶段 1 取消** | 完成（跳过） |
+| 2 | 最小闭环：loader 模式独立进程跑 hello dex | tidebox-17+（等真机日志） |
 | 3 | Binder/hwbinder socket 桥 + 私有属性服务 | 待办 |
 | 4 | device HAL 桥（传感器/音频/WiFi/相机/电池/网络） | 待办 |
 | 5 | goldfish EGL 图形桥 + GPU socket + 输入通道 | 待办 |
 | 6 | FrameworkSession 进程编排 + 集成到 App（ROM 打包/导入/启动） | 待办 |
+
+## 3.1 2026-12-03 沙箱静态验证结论（无真机，readelf/strings/反汇编取证）
+
+1. **GSI linker64 原生支持 `LD_CONFIG_FILE`**：二进制含该字符串；`#ifdef USE_LD_CONFIG_FILE`
+   裁剪会连带剔除字符串，字符串存在即代码存在。无需自编 bionic。
+2. **加载器模式存在**：`linker64 <绝对路径程序> [args...]`。证据字符串：
+   `error: expected absolute path: "%s"`（loader 模式 argv 校验）、
+   `error: linker cannot load itself`（防自加载守卫）、
+   `library "%s" not found: needed by main executable`（主程序加载路径）。
+3. **依赖闭包验证**：按 LoaderConfigBuilder 生成的 26 条 search paths，
+   dalvikvm64 → libart.so 全依赖闭包 13/13 命中，0 缺失。
+4. **ART 环境变量**：libartbase.so 查 `ANDROID_ART_ROOT`/`ANDROID_APEX_ROOT`/`ANDROID_DATA`，
+   由 App 以私有目录等价设置（替代 init 的 /apex 布局）。
+5. **boot classpath**：`com.android.art/javalib/`（core-oj/core-libart/okhttp/bouncycastle/
+   apache-xml）+ `com.android.i18n/javalib/core-icu4j.jar`；ICU 数据 `com.android.i18n/etc/icu/icudt78l.dat`。
+6. **CI 地基**：AOSP tag `android-17.0.0_r2` 存在；runner NDK 30 clang 21 支持
+   `aarch64-linux-android37` 目标；probe workflow 一次 23s。
 
 ## 4. 红线（避免重蹈覆辙）
 
@@ -100,7 +117,8 @@ LD_PRELOAD=<客体库>:...
 
 ## 5. 待验证的关键假设
 
-- [ ] Android 17 的 AOSP bionic tag 名（CI 上 `git ls-remote --tags` 探测）
-- [ ] Android 17 linker 的 `get_ld_config_file_path()` 源码结构（补丁锚点可能与 15 不同）
-- [ ] 官方 AOSP GSI 的 dalvikvm64/app_process64 是否在 APEX 内可直接用
-- [ ] 自建 linker 在 Android 17 API 37 目标下能否编译（`--target=aarch64-linux-android37`）
+- [x] Android 17 的 AOSP bionic tag 名 → `android-17.0.0_r2`（CI 探测确认）
+- [x] Android 17 linker 的 LD_CONFIG_FILE 可用性 → GSI 二进制原生支持，无需补丁
+- [x] 官方 AOSP GSI 的 dalvikvm64 在 APEX 内可直接用 → 依赖闭包 13/13 命中
+- [ ] loader 模式真机 exec 是否成功（等 tidebox-17+ 日志）
+- [ ] hello dex 是否跑通（ICU/tzdata 路径、ART init 的 property 依赖）

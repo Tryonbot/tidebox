@@ -38,6 +38,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: 生成 hello.dex（v2 客体闭环测试程序）
+        run: |
+          set -e
+          mkdir -p /tmp/hello app/src/main/assets
+          cat > /tmp/hello/Hello.java <<'EOF'
+          public class Hello {
+              public static void main(String[] args) {
+                  System.out.println("TideBox v2: guest ART alive, 6*7=" + (6 * 7));
+                  System.out.println("java.version=" + System.getProperty("java.version"));
+              }
+          }
+          EOF
+          javac --release 8 -d /tmp/hello /tmp/hello/Hello.java
+          D8=$(ls "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -1)
+          "$D8" --release --min-api 26 --output /tmp/hello /tmp/hello/Hello.class
+          mv /tmp/hello/classes.dex app/src/main/assets/hello.dex
+          ls -la app/src/main/assets/hello.dex
+
       - name: Locate preinstalled Android NDK
         id: ndk
         run: |
