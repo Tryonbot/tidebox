@@ -35,7 +35,11 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
-    packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        // GSI 原生 linker64 是 static-pie ELF，AGP 的 strip 对它可能失败；跳过处理
+        jniLibs { keepDebugSymbols += "**/libtide_loader64.so" }
+    }
     lint {
         // targetSdk=28 仅用于本地验证 execve 通道（W^X），不走 Google Play 上架。
         // lintVitalRelease 会把 ExpiredTargetSdkVersion 报成致命错误，此处跳过。

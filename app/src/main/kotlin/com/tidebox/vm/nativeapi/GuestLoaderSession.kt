@@ -4,6 +4,7 @@ import android.content.Context
 import com.tidebox.vm.core.TidePaths
 import com.tidebox.vm.data.LoaderConfigBuilder
 import com.tidebox.vm.data.RomManifest
+import com.tidebox.vm.data.RomRegistry
 import java.io.File
 
 /**

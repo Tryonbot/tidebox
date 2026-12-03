@@ -101,7 +101,15 @@ jobs:
           gradle-version: '8.9'
 
       - name: Build release APK
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
+        # 失败时把 gradle 错误尾部直接打进 step 输出——日志 API 502 时也能定位
+        run: |
+          gradle :app:assembleRelease --no-daemon --stacktrace > /tmp/gradle.log 2>&1 || {
+            echo "::group::gradle 失败尾部"
+            tail -120 /tmp/gradle.log
+            echo "::endgroup::"
+            exit 1
+          }
+          tail -5 /tmp/gradle.log
 
       - name: Locate APK
         id: apk
