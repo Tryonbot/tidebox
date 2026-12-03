@@ -53,16 +53,29 @@ class LoaderConfigBuilder {
         val paths = libDirs.joinToString(":")
         val root = systemRoot.absolutePath
 
+        // ART lib64 目录单独成 namespace：dalvikvm64 内部会引用 com_android_art
+        // （strings 取证：android_get_exported_namespace/android_link_namespaces），
+        // 不定义时退化为警告，定义后供 classloader 加载 native 库使用。
+        val artDirs = libDirs.filter { it.contains("/com.android.art/") }
+
         return buildString {
             appendLine("# TideBox v2 guest loader config（由 App 生成，勿手改）")
-            appendLine("dir.guest = $root:$root/system")
+            appendLine("dir.guest = $root")
+            appendLine("dir.guest = $root/system")
             appendLine()
             appendLine("[guest]")
-            appendLine("additional.namespaces =")
+            appendLine("additional.namespaces = com_android_art")
             appendLine("namespace.default.isolated = false")
             appendLine("namespace.default.visible = true")
             appendLine("namespace.default.search.paths = $paths")
             appendLine("namespace.default.permitted.paths = $root:$paths")
+            appendLine("namespace.default.links = com_android_art")
+            appendLine("namespace.default.link.com_android_art.allow_all_shared_libs = true")
+            appendLine()
+            appendLine("namespace.com_android_art.isolated = false")
+            appendLine("namespace.com_android_art.visible = true")
+            appendLine("namespace.com_android_art.search.paths = ${artDirs.joinToString(":")}")
+            appendLine("namespace.com_android_art.permitted.paths = $root")
         }
     }
 
